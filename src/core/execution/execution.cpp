@@ -290,10 +290,10 @@ class BytecodeEncoder : public Luau::BytecodeEncoder
 {
     inline void encode(uint32_t* data, size_t count) override
     {
-        for (auto i = 0; i < count;)
+        const auto* LookupTable = reinterpret_cast<const BYTE*>(Offsets::OpcodeLookupTable);
+        for (size_t i = 0; i < count;)
         {
             uint8_t Opcode = LUAU_INSN_OP(data[i]);
-            const auto LookupTable = reinterpret_cast<BYTE*>(Offsets::OpcodeLookupTable);
             uint8_t FinalOpcode = static_cast<uint8_t>(Opcode * ClientOffsets::Bytecode::OpcodeWireMultiplier);
             FinalOpcode = LookupTable[FinalOpcode];
 

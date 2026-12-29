@@ -420,8 +420,6 @@ module::core::environment::http_result_t module::core::environment::c_http::do_r
 
             result.success = true;
             result.status_code = status;
-            result.body = res->body;
-            result.headers = res->headers;
 
             ReleaseHttpClient(scheme_host, std::move(cli));
 
@@ -469,6 +467,9 @@ module::core::environment::http_result_t module::core::environment::c_http::do_r
                 current_url = next_url;
                 continue;
             }
+
+            result.body = std::move(res->body);
+            result.headers = std::move(res->headers);
 
             // Servers may gzip the body; decode it so scripts see plain text.
             const bool gzipEncoded = res->get_header_value("Content-Encoding") == "gzip";
