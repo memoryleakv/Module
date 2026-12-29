@@ -458,14 +458,12 @@ Execution::Result ExecuteBytecodeImpl(lua_State* L, const std::string& Bytecode,
         return Result;
     }
 
-    // Luau::compile prefixes compile errors with a NUL byte. Untracked
-    // execution preserves the historical luau_load path; tracked execution
-    // reports the compiler diagnostic directly as a compile failure.
-    if (Detailed && static_cast<unsigned char>(Bytecode[0]) == 0)
+    if (static_cast<unsigned char>(Bytecode[0]) == 0)
     {
         Result.code = Execution::ResultCode::CompileFailed;
         Result.error = Bytecode.size() > 1 ? Bytecode.substr(1) : "compilation failed";
-        LOGF("Execution", "Compilation failed: %s", Result.error.c_str());
+        if (Detailed)
+            LOGF("Execution", "Compilation failed: %s", Result.error.c_str());
         return Result;
     }
 
@@ -487,7 +485,7 @@ Execution::Result ExecuteBytecodeImpl(lua_State* L, const std::string& Bytecode,
     task_scheduler::SetThreadCapabilities(ExecutionThread, 8, MaxCapabilities);
 
     const double loadStartMs = SteadyNowMs();
-    int LoadStatus = luau_load(ExecutionThread, "@Script", Bytecode.c_str(), Bytecode.length(), NULL);
+    int LoadStatus = luau_load(ExecutionThread, "@Script", Bytecode.data(), Bytecode.size(), NULL);
     if (LoadStatus != LUA_OK)
     {
         const char* Error = lua_tostring(ExecutionThread, -1);
@@ -568,6 +566,7 @@ Execution::Result ExecuteBytecodeImpl(lua_State* L, const std::string& Bytecode,
 
     if (Detailed && Result.code == Execution::ResultCode::Success)
         LOG_INFO("Execution", "Executed %zu bytecode bytes", Bytecode.size());
+    lua_settop(L, OriginalTop);
 
     lua_settop(L, OriginalTop);
     return Result;

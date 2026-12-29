@@ -1926,7 +1926,8 @@ inline int FinishLoadstring(lua_State* L, const std::string& Bytecode, const cha
     }
 
     Closure* cls = clvalue(luaA_toobject(L, -1));
-    task_scheduler::SetProtoCapabilities(cls->l.p, &MaxCapabilities);
+    if (cls && !cls->isC && cls->l.p)
+        task_scheduler::SetProtoCapabilities(cls->l.p, &MaxCapabilities);
 
     LOG_TRACE("Loadstring", "Loaded %zu byte bytecode", Bytecode.size());
     return 1;
