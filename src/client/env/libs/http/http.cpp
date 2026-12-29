@@ -774,19 +774,17 @@ int module::core::environment::c_http::http_get_cont(lua_State* L, int status)
 
 inline int module::core::environment::c_http::http_get(lua_State* L)
 {
-    std::string url;
-
-    if (!lua_isstring(L, 1))
-    {
-        luaL_checkstring(L, 2);
-        url = lua_tostring(L, 2);
-    }
-    else
-    {
-        url = lua_tostring(L, 1);
-    }
-
     const int urlIndex = lua_isstring(L, 1) ? 1 : 2;
+    if (urlIndex == 2)
+        luaL_checkstring(L, 2);
+    size_t urlLen = 0;
+    const char* rawUrl = lua_tolstring(L, urlIndex, &urlLen);
+    std::string url(rawUrl ? rawUrl : "", rawUrl ? urlLen : 0);
+    if (url.find('\0') != std::string::npos)
+    {
+        luaL_argerror(L, urlIndex, ("invalid url"));
+        return 0;
+    }
     if (url.find(("http://")) != 0 && url.find(("https://")) != 0)
     {
         luaL_argerror(L, urlIndex, ("invalid protocol (expected 'http' or 'https')"));
@@ -1105,10 +1103,6 @@ inline int module::core::environment::c_http::request(lua_State* L)
 
 inline int module::core::environment::c_http::http_post(lua_State* L)
 {
-    std::string url;
-    std::string body;
-    std::string content_type = ("application/json");
-
     int arg_offset = 0;
     if (!lua_isstring(L, 1))
     {
@@ -1116,8 +1110,17 @@ inline int module::core::environment::c_http::http_post(lua_State* L)
         luaL_checkstring(L, 2);
     }
 
-    url = lua_tostring(L, 1 + arg_offset);
+    size_t url_len = 0;
+    const char* url_ptr = lua_tolstring(L, 1 + arg_offset, &url_len);
+    std::string url(url_ptr ? url_ptr : "", url_ptr ? url_len : 0);
+    if (url.find('\0') != std::string::npos)
+    {
+        luaL_argerror(L, 1 + arg_offset, ("invalid url"));
+        return 0;
+    }
 
+    std::string body;
+    std::string content_type = ("application/json");
     if (lua_isstring(L, 2 + arg_offset))
     {
         size_t body_len = 0;
@@ -1196,12 +1199,13 @@ inline int module::core::environment::c_http::http_post(lua_State* L)
     headers.insert({("Accept"), ("*/*")});
 
     return Yielding::YieldExecution(L,
-                                    [url, body, headers, content_type]() -> std::function<int(lua_State*)>
+                                    [url = std::move(url), body = std::move(body), headers = std::move(headers),
+                                     content_type = std::move(content_type)]() mutable -> std::function<int(lua_State*)>
                                     {
                                         auto result = std::make_shared<http_result_t>(
                                             do_request(H_POST, url, headers, body, content_type));
 
-                                        return [result](lua_State* L) -> int
+                                        return [result = std::move(result)](lua_State* L) -> int
                                         {
                                             if (!result->success)
                                             {
