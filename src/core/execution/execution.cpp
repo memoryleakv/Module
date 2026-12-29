@@ -481,30 +481,16 @@ Execution::Result ExecuteBytecodeImpl(lua_State* L, const std::string& Bytecode,
     }
 
     int OriginalTop = lua_gettop(L);
-    lua_State* ExecutionThread = lua_newthread(L);
-    if (!ExecutionThread)
-    {
-        LOGF("Execution", "lua_newthread returned null");
-        lua_settop(L, OriginalTop);
-        Result.code = Execution::ResultCode::LoadFailed;
-        Result.error = "lua_newthread returned null";
-        return Result;
-    }
-
     ThreadPerfGuard perfGuard;
-    perfGuard.state = ExecutionThread;
-
-    luaL_sandboxthread(ExecutionThread);
-    task_scheduler::SetThreadCapabilities(ExecutionThread, 8, MaxCapabilities);
+    perfGuard.state = L;
 
     const double loadStartMs = SteadyNowMs();
-    int LoadStatus = luau_load(ExecutionThread, "@Script", Bytecode.data(), Bytecode.size(), NULL);
+    int LoadStatus = luau_load(L, "@Script", Bytecode.data(), Bytecode.size(), NULL);
     if (LoadStatus != LUA_OK)
     {
-        const char* Error = lua_tostring(ExecutionThread, -1);
+        const char* Error = lua_tostring(L, -1);
         const std::string ErrorText = Error ? Error : "non-string error";
         LOGF("Execution", "Bytecode load failed (%d): %s", LoadStatus, ErrorText.c_str());
-        lua_pop(ExecutionThread, 1);
         lua_settop(L, OriginalTop);
         Result.code = Execution::ResultCode::LoadFailed;
         Result.error = ErrorText;
@@ -512,8 +498,18 @@ Execution::Result ExecuteBytecodeImpl(lua_State* L, const std::string& Bytecode,
     }
     const double loadMs = SteadyNowMs() - loadStartMs;
 
-    Closure* Closure = clvalue(luaA_toobject(ExecutionThread, -1));
+    Closure* Closure = clvalue(luaA_toobject(L, -1));
     task_scheduler::SetProtoCapabilities(Closure->l.p, &MaxCapabilities);
+
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushthread(L);
+    lua_getfenv(L, -1);
+    lua_remove(L, -2);
+    lua_setfield(L, -2, "__index");
+    lua_setreadonly(L, -1, 1);
+    lua_setmetatable(L, -2);
+    lua_setfenv(L, -2);
 
     Execution::CompileInfo perfInfo = compileInfo;
     if (perfInfo.bytecodeBytes == 0)
@@ -521,24 +517,24 @@ Execution::Result ExecuteBytecodeImpl(lua_State* L, const std::string& Bytecode,
     perfInfo.loadMs = loadMs;
     uint64_t perfId = RegisterPendingCompile(perfInfo);
     perfGuard.id = perfId;
-    lua_pushnumber(ExecutionThread, static_cast<double>(perfId));
-    PerfBegin(ExecutionThread);
-    lua_pop(ExecutionThread, 1);
+    lua_pushnumber(L, static_cast<double>(perfId));
+    PerfBegin(L);
+    lua_pop(L, 1);
 
-    lua_getglobal(ExecutionThread, "task");
-    lua_getfield(ExecutionThread, -1, "defer");
-    if (lua_isfunction(ExecutionThread, -1))
+    lua_getglobal(L, "task");
+    lua_getfield(L, -1, "defer");
+    if (lua_isfunction(L, -1))
     {
-        lua_remove(ExecutionThread, -2);
-        lua_insert(ExecutionThread, -2);
+        lua_remove(L, -2);
+        lua_insert(L, -2);
 
-        int Status = lua_pcall(ExecutionThread, 1, 0, 0);
+        int Status = lua_pcall(L, 1, 0, 0);
         if (Status != LUA_OK)
         {
-            const char* Error = lua_tostring(ExecutionThread, -1);
+            const char* Error = lua_tostring(L, -1);
             const std::string ErrorText = Error ? Error : "non-string error";
             LOGF("Execution", "task.defer failed (%d): %s", Status, ErrorText.c_str());
-            lua_pop(ExecutionThread, 1);
+            lua_pop(L, 1);
             DiscardPendingCompile(perfId);
             perfId = 0;
             perfGuard.id = 0;
@@ -553,14 +549,14 @@ Execution::Result ExecuteBytecodeImpl(lua_State* L, const std::string& Bytecode,
     }
     else
     {
-        lua_pop(ExecutionThread, 2);
-        int Status = lua_pcall(ExecutionThread, 0, 0, 0);
+        lua_pop(L, 2);
+        int Status = lua_pcall(L, 0, 0, 0);
         if (Status != LUA_OK)
         {
-            const char* Error = lua_tostring(ExecutionThread, -1);
+            const char* Error = lua_tostring(L, -1);
             const std::string ErrorText = Error ? Error : "non-string error";
             LOGF("Execution", "Direct execution failed (%d): %s", Status, ErrorText.c_str());
-            lua_pop(ExecutionThread, 1);
+            lua_pop(L, 1);
             DiscardPendingCompile(perfId);
             perfId = 0;
             perfGuard.id = 0;
