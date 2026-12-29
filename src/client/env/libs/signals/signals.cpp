@@ -2106,6 +2106,51 @@ int getconnectionsV2(lua_State* L)
     return 1;
 }
 
+static WalkResult find_list_reaching_sentinel(uintptr_t signalUd, uintptr_t sentinel)
+{
+    WalkResult out = {};
+    out.count = 0;
+    if (!signalUd || !sentinel)
+        return out;
+
+    for (int kind = 0; kind < kSignalBaseKinds; ++kind)
+    {
+        const uintptr_t base = resolve_signal_base(signalUd, kind);
+        if (!base)
+            continue;
+        for (uintptr_t off = 0; off < 0x200; off += sizeof(uintptr_t))
+        {
+            uintptr_t head = 0;
+            if (!signal_safe_read(reinterpret_cast<void*>(base + off), &head, sizeof(head)))
+                break;
+            if (!head || !IsPtrValid(head) || head == sentinel)
+                continue;
+
+            WalkResult candidate = walk_connections_fast(head);
+            bool sawSentinel = false;
+            for (int i = 0; i < candidate.count; ++i)
+            {
+                if (candidate.connections[i] == sentinel)
+                {
+                    sawSentinel = true;
+                    break;
+                }
+            }
+            if (sawSentinel)
+            {
+                for (int i = 0; i < candidate.count && out.count < 256; ++i)
+                {
+                    if (candidate.connections[i] != sentinel)
+                        out.connections[out.count++] = candidate.connections[i];
+                }
+                if (out.count > 0)
+                    return out;
+            }
+        }
+    }
+    return out;
+}
+
 int getconnections(lua_State* L)
 {
     std::lock_guard<std::recursive_mutex> sigLock(g_signalMutex);
@@ -2162,6 +2207,26 @@ int getconnections(lua_State* L)
     }
 
     WalkResult walked = walk_connections_safe(sentinel);
+    if (walked.count == 0)
+    {
+        walked = find_list_reaching_sentinel(reinterpret_cast<uintptr_t>(lua_touserdata(L, 1)), sentinel);
+        if (walked.count == 0 && lua_type(L, -1) != LUA_TLIGHTUSERDATA && lua_objlen(L, -1) >= 24)
+        {
+            for (const uintptr_t udOff : {uintptr_t{0x08}, uintptr_t{0x10}})
+            {
+                uintptr_t altSentinel = 0;
+                if (signal_safe_read(reinterpret_cast<uint8_t*>(ud) + udOff, &altSentinel, sizeof(altSentinel)) &&
+                    altSentinel && IsPtrValid(altSentinel))
+                {
+                    walked = walk_connections_safe(altSentinel);
+                    if (walked.count == 0)
+                        walked = find_list_reaching_sentinel(reinterpret_cast<uintptr_t>(lua_touserdata(L, 1)), altSentinel);
+                    if (walked.count > 0)
+                        break;
+                }
+            }
+        }
+    }
 
     lua_getfield(L, -1, ("Disconnect"));
     if (lua_isfunction(L, -1))
