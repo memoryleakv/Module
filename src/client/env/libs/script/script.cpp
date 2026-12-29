@@ -3246,6 +3246,420 @@ int getscriptglobals(lua_State* L)
     return 0;
 }
 
+static int EvalFilterObject(lua_State* L, int filterIdx, int argStart, int argCount)
+{
+    filterIdx = lua_absindex(L, filterIdx);
+    if (lua_isfunction(L, filterIdx))
+    {
+        lua_rawcheckstack(L, argCount + 1);
+        lua_pushvalue(L, filterIdx);
+        for (int i = 0; i < argCount; ++i)
+            lua_pushvalue(L, argStart + i);
+        if (lua_pcall(L, argCount, 1, 0) != LUA_OK)
+        {
+            lua_pop(L, 1);
+            return 0;
+        }
+        const int res = lua_toboolean(L, -1);
+        lua_pop(L, 1);
+        return res;
+    }
+    if (!lua_istable(L, filterIdx))
+        return 0;
+    lua_getfield(L, filterIdx, "Matches");
+    if (!lua_isfunction(L, -1))
+    {
+        lua_pop(L, 1);
+        return 0;
+    }
+    lua_rawcheckstack(L, argCount + 2);
+    lua_pushvalue(L, filterIdx);
+    for (int i = 0; i < argCount; ++i)
+        lua_pushvalue(L, argStart + i);
+    if (lua_pcall(L, argCount + 1, 1, 0) != LUA_OK)
+    {
+        lua_pop(L, 1);
+        return 0;
+    }
+    const int res = lua_toboolean(L, -1);
+    lua_pop(L, 1);
+    return res;
+}
+
+static int FilterCallTrampoline(lua_State* L)
+{
+    lua_getfield(L, 1, "Matches");
+    if (!lua_isfunction(L, -1))
+    {
+        lua_pop(L, 1);
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    const int top = lua_gettop(L);
+    lua_insert(L, 1);
+    lua_call(L, top - 1, 1);
+    return 1;
+}
+
+static void AttachFilterMeta(lua_State* L, int tblIdx)
+{
+    tblIdx = lua_absindex(L, tblIdx);
+    lua_newtable(L);
+    lua_pushcfunction(L, FilterCallTrampoline, "filter_call");
+    lua_setfield(L, -2, "__call");
+    lua_setmetatable(L, tblIdx);
+}
+
+static int AnyFilterMatches(lua_State* L)
+{
+    const int top = lua_gettop(L);
+    lua_getfield(L, 1, "Filters");
+    if (!lua_istable(L, -1))
+    {
+        lua_pop(L, 1);
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    const int listIdx = lua_gettop(L);
+    const int n = static_cast<int>(lua_objlen(L, listIdx));
+    for (int i = 1; i <= n; ++i)
+    {
+        lua_rawgeti(L, listIdx, i);
+        const int ok = EvalFilterObject(L, -1, 2, top - 1);
+        lua_pop(L, 1);
+        if (ok)
+        {
+            lua_pop(L, 1);
+            lua_pushboolean(L, 1);
+            return 1;
+        }
+    }
+    lua_pop(L, 1);
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+static int AllFilterMatches(lua_State* L)
+{
+    const int top = lua_gettop(L);
+    lua_getfield(L, 1, "Filters");
+    if (!lua_istable(L, -1))
+    {
+        lua_pop(L, 1);
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    const int listIdx = lua_gettop(L);
+    const int n = static_cast<int>(lua_objlen(L, listIdx));
+    for (int i = 1; i <= n; ++i)
+    {
+        lua_rawgeti(L, listIdx, i);
+        const int ok = EvalFilterObject(L, -1, 2, top - 1);
+        lua_pop(L, 1);
+        if (!ok)
+        {
+            lua_pop(L, 1);
+            lua_pushboolean(L, 0);
+            return 1;
+        }
+    }
+    lua_pop(L, 1);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+static int NotFilterMatches(lua_State* L)
+{
+    const int top = lua_gettop(L);
+    lua_getfield(L, 1, "Filter");
+    const int ok = EvalFilterObject(L, -1, 2, top - 1);
+    lua_pop(L, 1);
+    lua_pushboolean(L, ok ? 0 : 1);
+    return 1;
+}
+
+static int TypeFilterMatches(lua_State* L)
+{
+    lua_getfield(L, 1, "ArgIndex");
+    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
+    lua_pop(L, 1);
+    lua_getfield(L, 1, "ExpectedType");
+    const char* expected = lua_tostring(L, -1);
+    lua_pop(L, 1);
+    const int targetStack = 1 + argIdx;
+    if (!expected || argIdx < 1 || targetStack > lua_gettop(L))
+    {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    const char* actual = luaL_typename(L, targetStack);
+    lua_pushboolean(L, actual && std::strcmp(actual, expected) == 0);
+    return 1;
+}
+
+static int NamecallFilterMatches(lua_State* L)
+{
+    lua_getfield(L, 1, "Method");
+    const char* expected = lua_tostring(L, -1);
+    lua_pop(L, 1);
+    const char* actual = lua_namecallatom(L, nullptr);
+    lua_pushboolean(L, expected && actual && std::strcmp(actual, expected) == 0);
+    return 1;
+}
+
+static int InstanceFilterMatches(lua_State* L)
+{
+    lua_getfield(L, 1, "ArgIndex");
+    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
+    lua_pop(L, 1);
+    lua_getfield(L, 1, "ClassName");
+    const char* className = lua_tostring(L, -1);
+    lua_pop(L, 1);
+    const int targetStack = 1 + argIdx;
+    if (!className || argIdx < 1 || targetStack > lua_gettop(L) || !lua_isuserdata(L, targetStack))
+    {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    const char* tn = luaL_typename(L, targetStack);
+    if (!tn || std::strcmp(tn, "Instance") != 0)
+    {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    lua_getfield(L, targetStack, "IsA");
+    if (!lua_isfunction(L, -1))
+    {
+        lua_pop(L, 1);
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    lua_pushvalue(L, targetStack);
+    lua_pushstring(L, className);
+    if (lua_pcall(L, 2, 1, 0) != LUA_OK)
+    {
+        lua_pop(L, 1);
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    const int ok = lua_toboolean(L, -1);
+    lua_pop(L, 1);
+    lua_pushboolean(L, ok);
+    return 1;
+}
+
+static int UserdataFilterMatches(lua_State* L)
+{
+    lua_getfield(L, 1, "ArgIndex");
+    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
+    lua_pop(L, 1);
+    const int targetStack = 1 + argIdx;
+    lua_pushboolean(L, argIdx >= 1 && targetStack <= lua_gettop(L) && lua_type(L, targetStack) == LUA_TUSERDATA);
+    return 1;
+}
+
+static int ArgFilterMatches(lua_State* L)
+{
+    lua_getfield(L, 1, "ArgIndex");
+    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
+    lua_pop(L, 1);
+    const int targetStack = 1 + argIdx;
+    if (argIdx < 1 || targetStack > lua_gettop(L))
+    {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    lua_getfield(L, 1, "Value");
+    const int eq = lua_equal(L, targetStack, -1);
+    lua_pop(L, 1);
+    lua_pushboolean(L, eq);
+    return 1;
+}
+
+static int BuildMultiFilter(lua_State* L, const char* kind, lua_CFunction matchFn)
+{
+    const int argc = lua_gettop(L);
+    lua_newtable(L);
+    const int outIdx = lua_gettop(L);
+    lua_pushstring(L, kind);
+    lua_setfield(L, outIdx, "Type");
+    lua_newtable(L);
+    const int listIdx = lua_gettop(L);
+    if (argc == 1 && lua_istable(L, 1) && !lua_getmetatable(L, 1))
+    {
+        const int n = static_cast<int>(lua_objlen(L, 1));
+        for (int i = 1; i <= n; ++i)
+        {
+            lua_rawgeti(L, 1, i);
+            lua_rawseti(L, listIdx, i);
+        }
+    }
+    else
+    {
+        if (argc == 1 && lua_istable(L, 1))
+            lua_pop(L, 1);
+        for (int i = 1; i <= argc; ++i)
+        {
+            lua_pushvalue(L, i);
+            lua_rawseti(L, listIdx, i);
+        }
+    }
+    lua_setfield(L, outIdx, "Filters");
+    lua_pushcfunction(L, matchFn, kind);
+    lua_setfield(L, outIdx, "Matches");
+    AttachFilterMeta(L, outIdx);
+    return 1;
+}
+
+static int AnyFilter_new(lua_State* L)
+{
+    return BuildMultiFilter(L, "AnyFilter", AnyFilterMatches);
+}
+
+static int AllFilter_new(lua_State* L)
+{
+    return BuildMultiFilter(L, "AllFilter", AllFilterMatches);
+}
+
+static int NotFilter_new(lua_State* L)
+{
+    luaL_checkany(L, 1);
+    lua_newtable(L);
+    const int outIdx = lua_gettop(L);
+    lua_pushstring(L, "NotFilter");
+    lua_setfield(L, outIdx, "Type");
+    lua_pushvalue(L, 1);
+    lua_setfield(L, outIdx, "Filter");
+    lua_pushcfunction(L, NotFilterMatches, "NotFilter");
+    lua_setfield(L, outIdx, "Matches");
+    AttachFilterMeta(L, outIdx);
+    return 1;
+}
+
+static int TypeFilter_new(lua_State* L)
+{
+    const int argIdx = luaL_checkinteger(L, 1);
+    const char* typeName = luaL_checkstring(L, 2);
+    lua_newtable(L);
+    const int outIdx = lua_gettop(L);
+    lua_pushstring(L, "TypeFilter");
+    lua_setfield(L, outIdx, "Type");
+    lua_pushinteger(L, argIdx);
+    lua_setfield(L, outIdx, "ArgIndex");
+    lua_pushstring(L, typeName);
+    lua_setfield(L, outIdx, "ExpectedType");
+    lua_pushcfunction(L, TypeFilterMatches, "TypeFilter");
+    lua_setfield(L, outIdx, "Matches");
+    AttachFilterMeta(L, outIdx);
+    return 1;
+}
+
+static int NamecallFilter_new(lua_State* L)
+{
+    const char* method = luaL_checkstring(L, 1);
+    lua_newtable(L);
+    const int outIdx = lua_gettop(L);
+    lua_pushstring(L, "NamecallFilter");
+    lua_setfield(L, outIdx, "Type");
+    lua_pushstring(L, method);
+    lua_setfield(L, outIdx, "Method");
+    lua_pushcfunction(L, NamecallFilterMatches, "NamecallFilter");
+    lua_setfield(L, outIdx, "Matches");
+    AttachFilterMeta(L, outIdx);
+    return 1;
+}
+
+static int InstanceFilter_new(lua_State* L)
+{
+    const int argIdx = luaL_checkinteger(L, 1);
+    const char* className = luaL_checkstring(L, 2);
+    lua_newtable(L);
+    const int outIdx = lua_gettop(L);
+    lua_pushstring(L, "InstanceFilter");
+    lua_setfield(L, outIdx, "Type");
+    lua_pushinteger(L, argIdx);
+    lua_setfield(L, outIdx, "ArgIndex");
+    lua_pushstring(L, className);
+    lua_setfield(L, outIdx, "ClassName");
+    lua_pushcfunction(L, InstanceFilterMatches, "InstanceFilter");
+    lua_setfield(L, outIdx, "Matches");
+    AttachFilterMeta(L, outIdx);
+    return 1;
+}
+
+static int UserdataFilter_new(lua_State* L)
+{
+    const int argIdx = luaL_checkinteger(L, 1);
+    lua_newtable(L);
+    const int outIdx = lua_gettop(L);
+    lua_pushstring(L, "UserdataFilter");
+    lua_setfield(L, outIdx, "Type");
+    lua_pushinteger(L, argIdx);
+    lua_setfield(L, outIdx, "ArgIndex");
+    lua_pushcfunction(L, UserdataFilterMatches, "UserdataFilter");
+    lua_setfield(L, outIdx, "Matches");
+    AttachFilterMeta(L, outIdx);
+    return 1;
+}
+
+static int ArgFilter_new(lua_State* L)
+{
+    const int argIdx = luaL_checkinteger(L, 1);
+    luaL_checkany(L, 2);
+    lua_newtable(L);
+    const int outIdx = lua_gettop(L);
+    lua_pushstring(L, "ArgFilter");
+    lua_setfield(L, outIdx, "Type");
+    lua_pushinteger(L, argIdx);
+    lua_setfield(L, outIdx, "ArgIndex");
+    lua_pushvalue(L, 2);
+    lua_setfield(L, outIdx, "Value");
+    lua_pushcfunction(L, ArgFilterMatches, "ArgFilter");
+    lua_setfield(L, outIdx, "Matches");
+    AttachFilterMeta(L, outIdx);
+    return 1;
+}
+
+static int FilterCtorCall(lua_State* L)
+{
+    lua_getfield(L, 1, "new");
+    if (!lua_isfunction(L, -1))
+    {
+        lua_pop(L, 1);
+        lua_pushnil(L);
+        return 1;
+    }
+    const int top = lua_gettop(L);
+    lua_replace(L, 1);
+    lua_call(L, top - 1, 1);
+    return 1;
+}
+
+static void RegisterFilterClass(lua_State* L, const char* name, lua_CFunction ctor)
+{
+    lua_newtable(L);
+    const int tbl = lua_gettop(L);
+    lua_pushcfunction(L, ctor, name);
+    lua_setfield(L, tbl, "new");
+    lua_newtable(L);
+    lua_pushcfunction(L, FilterCtorCall, name);
+    lua_setfield(L, -2, "__call");
+    lua_setmetatable(L, tbl);
+    lua_setglobal(L, name);
+}
+
+static int getfilter(lua_State* L)
+{
+    if (lua_isnoneornil(L, 1))
+    {
+        lua_getglobal(L, "FilterBase");
+        return 1;
+    }
+    const char* name = luaL_checkstring(L, 1);
+    lua_getglobal(L, name);
+    return 1;
+}
+
 void register_lib(lua_State* L)
 {
     if (!L)
@@ -3277,5 +3691,23 @@ void register_lib(lua_State* L)
     Environment->make_global(L, ("dumpstring"), getscriptbytecode, Script::funcnameinc++);
     Environment->make_global(L, ("disassemble"), disassemble, Script::funcnameinc++);
     Environment->make_global(L, ("getallthreads"), getallthreads, Script::funcnameinc++);
+    RegisterFilterClass(L, "AnyFilter", AnyFilter_new);
+    RegisterFilterClass(L, "AllFilter", AllFilter_new);
+    RegisterFilterClass(L, "NotFilter", NotFilter_new);
+    RegisterFilterClass(L, "TypeFilter", TypeFilter_new);
+    RegisterFilterClass(L, "NamecallFilter", NamecallFilter_new);
+    RegisterFilterClass(L, "InstanceFilter", InstanceFilter_new);
+    RegisterFilterClass(L, "UserdataFilter", UserdataFilter_new);
+    RegisterFilterClass(L, "ArgFilter", ArgFilter_new);
+    lua_newtable(L);
+    const char* filterNames[] = {"AnyFilter",      "AllFilter",      "NotFilter",    "TypeFilter",
+                                 "NamecallFilter", "InstanceFilter", "UserdataFilter", "ArgFilter"};
+    for (const char* fname : filterNames)
+    {
+        lua_getglobal(L, fname);
+        lua_setfield(L, -2, fname);
+    }
+    lua_setglobal(L, "FilterBase");
+    Environment->make_global(L, ("getfilter"), getfilter, Script::funcnameinc++);
 }
 } // namespace Script
