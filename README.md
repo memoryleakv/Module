@@ -15,7 +15,7 @@
   <img alt="License" src="https://img.shields.io/badge/license-GPL--3.0-blue">
 </p>
 
-> **Module version:** `1.7.8`
+> **Module version:** `1.7.81`
 > **Target client:** `0.751.0.7511608` (`version-dad5a61e875c45b3 supported`)
 > **Repository:** [Orion-Executor/Module](https://github.com/Orion-Executor/Module)
 

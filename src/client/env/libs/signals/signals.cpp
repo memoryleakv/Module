@@ -116,8 +116,8 @@ static std::uintptr_t read_weak_object_field(std::uintptr_t slot_wrapper)
     std::uintptr_t fallback = 0;
     for (const uintptr_t candidate :
          {ConnOffsets::SlotWrapper::weak_object_ref, ConnOffsets::SlotWrapper::weak_object_ref_fallback,
-          ConnOffsets::SlotWrapper::weak_object_ref_legacy, ConnOffsets::weak_object_ref_legacy, uintptr_t{0x60},
-          uintptr_t{0x28}, uintptr_t{0x38}, uintptr_t{0x80}, uintptr_t{0x88}})
+          ConnOffsets::SlotWrapper::weak_object_ref_legacy, ConnOffsets::weak_object_ref_legacy,
+          uintptr_t{0x60}, uintptr_t{0x28}, uintptr_t{0x38}, uintptr_t{0x80}, uintptr_t{0x88}})
     {
         std::uintptr_t ptr = 0;
         if (signal_safe_read(reinterpret_cast<void*>(slot_wrapper + candidate), &ptr, sizeof(ptr)))
@@ -200,6 +200,7 @@ struct DisabledSlotState
     lua_State* thread;
     std::int32_t origFuncId;
     std::int32_t noopFuncId;
+    std::uintptr_t funcOff;
 };
 
 inline std::unordered_map<std::uintptr_t, DisabledSlotState> g_disabled_slot_funcs;
@@ -422,8 +423,8 @@ static bool disabled_state_is_live(std::uintptr_t connection, const DisabledSlot
     if (thread_ptr != reinterpret_cast<std::uintptr_t>(state.thread))
         return false;
     std::int32_t function_id = 0;
-    signal_safe_read(reinterpret_cast<void*>(state.weakObj + ConnOffsets::SlotWrapper::function_id), &function_id,
-                     sizeof(function_id));
+    const std::uintptr_t off = state.funcOff ? state.funcOff : ConnOffsets::SlotWrapper::function_id;
+    signal_safe_read(reinterpret_cast<void*>(state.weakObj + off), &function_id, sizeof(function_id));
     return function_id == state.noopFuncId;
 }
 
@@ -492,8 +493,8 @@ static Closure* get_connection_function(std::uintptr_t weak_obj)
                 return cl;
         }
         for (const uintptr_t off :
-             {ConnOffsets::SlotWrapper::function_id, ConnOffsets::SlotWrapper::function_id_fallback, uintptr_t{0x28},
-              uintptr_t{0x38}, uintptr_t{0x3C}, uintptr_t{0x40}})
+             {ConnOffsets::SlotWrapper::function_id, ConnOffsets::SlotWrapper::function_id_fallback,
+              uintptr_t{0x28}, uintptr_t{0x38}, uintptr_t{0x3C}, uintptr_t{0x40}})
         {
             std::int32_t cand = 0;
             if (signal_safe_read(reinterpret_cast<void*>(weak_obj + off), &cand, sizeof(cand)) && cand > 0)
@@ -937,7 +938,7 @@ static int conn_disable(lua_State* L)
                 if (noopFuncId > 0 &&
                     signal_safe_write(reinterpret_cast<void*>(weak_obj + funcOff), &noopFuncId, sizeof(noopFuncId)))
                 {
-                    g_disabled_slot_funcs[con->connection] = {weak_obj, thread, origFuncId, noopFuncId};
+                    g_disabled_slot_funcs[con->connection] = {weak_obj, thread, origFuncId, noopFuncId, funcOff};
                     set_enabled(con, 0);
                     return 0;
                 }
@@ -964,8 +965,8 @@ static void restore_disabled_slot(std::uintptr_t connection)
 
     if (live && state.weakObj && IsPtrValid(state.weakObj) && state.origFuncId > 0)
     {
-        signal_safe_write(reinterpret_cast<void*>(state.weakObj + ConnOffsets::SlotWrapper::function_id),
-                          &state.origFuncId, sizeof(state.origFuncId));
+        const std::uintptr_t off = state.funcOff ? state.funcOff : ConnOffsets::SlotWrapper::function_id;
+        signal_safe_write(reinterpret_cast<void*>(state.weakObj + off), &state.origFuncId, sizeof(state.origFuncId));
     }
     if (state.thread && lua_thread_looks_alive(state.thread) && state.noopFuncId > 0)
     {
@@ -1026,10 +1027,7 @@ static int conn_enable(lua_State* L)
 
     connection_is_disconnected(0);
     if (find_live_disabled_state(con->connection, nullptr))
-    {
         restore_disabled_slot(con->connection);
-        return 0;
-    }
 
     set_enabled(con, con->oldEnabled ? con->oldEnabled : 1);
     return 0;
@@ -2228,8 +2226,7 @@ int getconnections(lua_State* L)
                 {
                     walked = walk_connections_safe(altSentinel);
                     if (walked.count == 0)
-                        walked =
-                            find_list_reaching_sentinel(reinterpret_cast<uintptr_t>(lua_touserdata(L, 1)), altSentinel);
+                        walked = find_list_reaching_sentinel(reinterpret_cast<uintptr_t>(lua_touserdata(L, 1)), altSentinel);
                     if (walked.count > 0)
                         break;
                 }
