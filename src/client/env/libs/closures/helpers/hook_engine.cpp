@@ -1619,6 +1619,7 @@ int hookfunction(lua_State* L)
 }
 int restorefunction(lua_State* L)
 {
+    std::lock_guard<std::recursive_mutex> writeLk(g_hookWriteMutex);
     const int argCount = lua_gettop(L);
     HookRecord* record = nullptr;
     HookLayer* layer = nullptr;
