@@ -74,20 +74,58 @@ bool HasCrlf(const std::string& value)
     return value.find('\r') != std::string::npos || value.find('\n') != std::string::npos;
 }
 
+bool IsBlockedLocalOrMetadataHost(std::string_view host)
+{
+    if (host.empty())
+        return false;
+    char buf[256];
+    if (host.size() >= sizeof(buf))
+        return false;
+    for (size_t i = 0; i < host.size(); ++i)
+    {
+        unsigned char c = static_cast<unsigned char>(host[i]);
+        buf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c);
+    }
+    const std::string_view lower(buf, host.size());
+    if (lower == "localhost" || lower == "::1" || lower == "0.0.0.0" || lower == "169.254.169.254")
+        return true;
+    if (lower.size() >= 4 && lower.compare(0, 4, "127.") == 0)
+        return true;
+    return false;
+}
+
 bool IsLuarmorUrl(const std::string& url)
 {
     const auto p = module::core::environment::c_http::parse_url(url);
     if (p.host.empty())
         return false;
-    std::string host = p.host;
-    std::transform(host.begin(), host.end(), host.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     constexpr std::string_view kDomain = "luarmor.net";
     constexpr std::string_view kSubdomain = ".luarmor.net";
-    if (host == kDomain)
+    auto eqIgnoreCase = [](std::string_view a, std::string_view b)
+    {
+        if (a.size() != b.size())
+            return false;
+        for (size_t i = 0; i < a.size(); ++i)
+        {
+            unsigned char ca = static_cast<unsigned char>(a[i]);
+            unsigned char cb = static_cast<unsigned char>(b[i]);
+            if (ca >= 'A' && ca <= 'Z')
+                ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+            if (cb >= 'A' && cb <= 'Z')
+                cb = static_cast<unsigned char>(cb + ('a' - 'A'));
+            if (ca != cb)
+                return false;
+        }
         return true;
-    return host.size() > kSubdomain.size() &&
-           host.compare(host.size() - kSubdomain.size(), kSubdomain.size(), kSubdomain) == 0;
+    };
+    if (eqIgnoreCase(p.host, kDomain))
+        return true;
+    if (p.host.size() > kSubdomain.size())
+    {
+        const std::string_view tail(p.host.data() + p.host.size() - kSubdomain.size(), kSubdomain.size());
+        return eqIgnoreCase(tail, kSubdomain);
+    }
+    return false;
 }
 } // namespace
 
@@ -97,6 +135,9 @@ int module::core::environment::c_http::funcnameinc = 0;
 
 bool module::core::environment::c_http::is_url_blocked(const std::string& url)
 {
+    const auto parsed = parse_url(url);
+    if (IsBlockedLocalOrMetadataHost(parsed.host))
+        return true;
     for (const auto& domain : blocked_domains)
     {
         auto it = std::search(url.begin(), url.end(), domain.begin(), domain.end(),
@@ -845,8 +886,15 @@ inline int module::core::environment::c_http::request(lua_State* L)
     if (!lua_isstring(L, -1))
         luaL_error(L, ("missing or invalid 'Url'"));
 
-    std::string url = lua_tostring(L, -1);
+    size_t urlLen = 0;
+    const char* rawUrl = lua_tolstring(L, -1, &urlLen);
+    std::string url(rawUrl ? rawUrl : "", rawUrl ? urlLen : 0);
     lua_pop(L, 1);
+    if (url.find('\0') != std::string::npos)
+    {
+        luaL_error(L, ("invalid url"));
+        return 0;
+    }
 
     if (url.find(("http://")) != 0 && url.find(("https://")) != 0)
     {

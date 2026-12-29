@@ -737,7 +737,8 @@ int loadfileasync(lua_State* L)
                         return 2;
                     }
                     Closure* cl = clvalue(luaA_toobject(L, -1));
-                    task_scheduler::SetProtoCapabilities(cl->l.p, &MaxCapabilities);
+                    if (cl && !cl->isC && cl->l.p)
+                        task_scheduler::SetProtoCapabilities(cl->l.p, &MaxCapabilities);
                     return 1;
                 };
             });
