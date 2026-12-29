@@ -65,8 +65,9 @@ constexpr size_t kMaxCacheTotalBytes = 16 * 1024 * 1024;
 
 void EvictBytecodeCacheLocked(size_t incomingBytes)
 {
-    while (!g_BytecodeCacheOrder.empty() && (g_BytecodeCache.size() >= kMaxCacheEntries ||
-                                             g_BytecodeCacheTotalBytes + incomingBytes > kMaxCacheTotalBytes))
+    while (!g_BytecodeCacheOrder.empty() &&
+           (g_BytecodeCache.size() >= kMaxCacheEntries ||
+            g_BytecodeCacheTotalBytes + incomingBytes > kMaxCacheTotalBytes))
     {
         const BytecodeCacheKey oldest = g_BytecodeCacheOrder.front();
         g_BytecodeCacheOrder.pop_front();
@@ -518,15 +519,11 @@ Execution::Result ExecuteBytecodeImpl(lua_State* L, const std::string& Bytecode,
     if (perfInfo.bytecodeBytes == 0)
         perfInfo.bytecodeBytes = Bytecode.size();
     perfInfo.loadMs = loadMs;
-    const int closureIndex = lua_gettop(ExecutionThread);
-    uint64_t perfId = 0;
-    if (WrapWithPerf(ExecutionThread, closureIndex, perfInfo, perfId))
-    {
-        perfGuard.id = perfId;
-        struct Closure* Wrapped = clvalue(luaA_toobject(ExecutionThread, -1));
-        if (Wrapped)
-            task_scheduler::SetProtoCapabilities(Wrapped->l.p, &MaxCapabilities);
-    }
+    uint64_t perfId = RegisterPendingCompile(perfInfo);
+    perfGuard.id = perfId;
+    lua_pushnumber(ExecutionThread, static_cast<double>(perfId));
+    PerfBegin(ExecutionThread);
+    lua_pop(ExecutionThread, 1);
 
     lua_getglobal(ExecutionThread, "task");
     lua_getfield(ExecutionThread, -1, "defer");
