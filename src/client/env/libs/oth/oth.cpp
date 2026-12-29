@@ -510,10 +510,23 @@ static void dclean(lua_State* L, Closure* o)
 }
 static std::unordered_set<lua_State*> g_borrowedUd;
 
+struct BaseCcallsGuard
+{
+    lua_State* t;
+    explicit BaseCcallsGuard(lua_State* s) : t(s)
+    {
+        ++t->baseCcalls;
+    }
+    ~BaseCcallsGuard()
+    {
+        --t->baseCcalls;
+    }
+};
+
 static void hlclean(lua_State* L, lua_State* hl)
 {
     std::lock_guard<std::recursive_mutex> oth_lock(g_othStateMutex);
-    if (g_borrowedUd.erase(hl) > 0 && hl->userdata == L->userdata)
+    if (g_borrowedUd.erase(hl) > 0 && hl->userdata == L->userdata && hl->status != LUA_YIELD)
         hl->userdata = nullptr;
     auto ri = g_pr.find(L);
     if (ri != g_pr.end())
@@ -548,7 +561,7 @@ static int oproxy_impl(lua_State* L)
         luaC_threadbarrier(L);
         setclvalue(L, L->top++, orig);
         lua_insert(L, 1);
-        lua_call(L, n, LUA_MULTRET);
+        luaD_callint(L, L->top - n - 1, LUA_MULTRET, lua_isyieldable(L) != 0);
         if (L->status == LUA_YIELD || L->status == LUA_BREAK || L->status == SCHEDULED_REENTRY)
             return -1;
         return lua_gettop(L);
@@ -580,9 +593,11 @@ static int preq_impl(lua_State* L, lua_State* hl)
     {
         lua_rawcheckstack(hl, 1);
         lua_pushstring(hl, ("oth: collected"));
-        hl->baseCcalls++;
-        int s = lua_resume(hl, L, 0);
-        hl->baseCcalls--;
+        int s = 0;
+        {
+            BaseCcallsGuard cc(hl);
+            s = lua_resume(hl, L, 0);
+        }
         return s;
     }
     lua_settop(L, 0);
@@ -622,9 +637,11 @@ static int preq_impl(lua_State* L, lua_State* hl)
         lua_rawcheckstack(hl, nr);
         lua_xmove(L, hl, nr);
     }
-    hl->baseCcalls++;
-    int s = lua_resume(hl, L, nr);
-    hl->baseCcalls--;
+    int s = 0;
+    {
+        BaseCcallsGuard cc(hl);
+        s = lua_resume(hl, L, nr);
+    }
     if (hl->ci && hl->ci->top < hl->top)
         hl->ci->top = hl->top;
     return s;
@@ -674,7 +691,7 @@ static int H_impl(lua_State* L)
         luaC_threadbarrier(L);
         setclvalue(L, L->top++, oc);
         lua_insert(L, 1);
-        lua_call(L, n, LUA_MULTRET);
+        luaD_callint(L, L->top - n - 1, LUA_MULTRET, lua_isyieldable(L) != 0);
         if (L->status == LUA_YIELD || L->status == LUA_BREAK || L->status == SCHEDULED_REENTRY)
             return -1;
         return lua_gettop(L);
@@ -720,13 +737,11 @@ static int H_impl(lua_State* L)
     int st = 0;
     try
     {
-        hl->baseCcalls++;
+        BaseCcallsGuard cc(hl);
         st = lua_resume(hl, nullptr, na);
-        hl->baseCcalls--;
     }
     catch (...)
     {
-        hl->baseCcalls--;
         // The hook thread threw the client's own exception type. Keep the
         // original message if it made it onto the thread stack.
         std::string emsg = "oth: hook error";
@@ -839,6 +854,18 @@ static int HC_impl(lua_State* L, int status)
     if (pi == g_ph.end())
         return 0;
     lua_State* hl = pi->second;
+    struct HlGuard
+    {
+        lua_State* L;
+        lua_State* hl;
+        bool active = true;
+        ~HlGuard()
+        {
+            if (active)
+                hlclean(L, hl);
+        }
+    } hlGuard{L, hl};
+    TString* snc = L->namecall;
     if (g_pn.count(L))
     {
         g_pn.erase(L);
@@ -849,26 +876,35 @@ static int HC_impl(lua_State* L, int status)
             lua_rawcheckstack(hl, nr);
             lua_xmove(L, hl, nr);
         }
-        hl->baseCcalls++;
-        int hs = lua_resume(hl, L, nr);
-        hl->baseCcalls--;
+        int hs = 0;
+        {
+            BaseCcallsGuard cc(hl);
+            hs = lua_resume(hl, L, nr);
+        }
         if (hl->ci && hl->ci->top < hl->top)
             hl->ci->top = hl->top;
         while (hs == LUA_YIELD && g_rq.count(hl))
         {
+            L->namecall = snc;
             hs = preq(L, hl);
             if (hs == -1)
                 break;
             if (hl->ci && hl->ci->top < hl->top)
                 hl->ci->top = hl->top;
         }
+        L->namecall = snc;
         if (L->status == LUA_YIELD || L->status == LUA_BREAK || L->status == SCHEDULED_REENTRY)
+        {
+            hlGuard.active = false;
             return -1;
+        }
         if (hs == LUA_YIELD)
         {
+            hlGuard.active = false;
             hlclean(L, hl);
             return 0;
         }
+        hlGuard.active = false;
         hlclean(L, hl);
         if (hs != LUA_OK && hs != -1)
         {
@@ -897,9 +933,11 @@ static int HC_impl(lua_State* L, int status)
         lua_rawcheckstack(hl, na);
         lua_xmove(L, hl, na);
     }
-    hl->baseCcalls++;
-    int hs = lua_resume(hl, L, na);
-    hl->baseCcalls--;
+    int hs = 0;
+    {
+        BaseCcallsGuard cc(hl);
+        hs = lua_resume(hl, L, na);
+    }
     if (hl->ci && hl->ci->top < hl->top)
         hl->ci->top = hl->top;
     if (L->status == LUA_YIELD || L->status == LUA_BREAK || L->status == SCHEDULED_REENTRY)
@@ -914,8 +952,10 @@ static int HC_impl(lua_State* L, int status)
         set_pr_ref(L);
         lua_pop(L, 1);
         g_ph[L] = hl;
+        hlGuard.active = false;
         return lua_yield(L, 0);
     }
+    hlGuard.active = false;
     hlclean(L, hl);
     if (hs != LUA_OK)
     {
@@ -1718,6 +1758,7 @@ void register_lib(lua_State* L)
 
 void ResetLibrary()
 {
+    std::lock_guard<std::recursive_mutex> lock(g_othStateMutex);
     s_pg.inv();
     g_hf = nullptr;
     g_oc.clear();
@@ -1733,10 +1774,8 @@ void ResetLibrary()
     g_fwd.clear();
     s_wm.clear();
     s_gc.drop();
-    {
-        std::lock_guard<std::recursive_mutex> lock(g_othStateMutex);
-        g_activeFakeFrames.clear();
-        g_trampolineCallStates.clear();
-    }
+    g_borrowedUd.clear();
+    g_activeFakeFrames.clear();
+    g_trampolineCallStates.clear();
 }
 } // namespace Oth
