@@ -236,27 +236,56 @@ static std::uintptr_t get_weak_object_via_chain(std::uintptr_t signalPtr)
 
 static std::uintptr_t get_weak_object_ptr(std::uintptr_t signalPtr)
 {
+    std::uintptr_t fallback = 0;
     std::uintptr_t slot_wrapper = 0;
-    if (!signal_safe_read(reinterpret_cast<void*>(signalPtr + ConnOffsets::Connection::slot_wrapper), &slot_wrapper,
-                          sizeof(slot_wrapper)))
-        return 0;
-    if (!slot_wrapper)
-        return 0;
+    if (signal_safe_read(reinterpret_cast<void*>(signalPtr + ConnOffsets::Connection::slot_wrapper), &slot_wrapper,
+                         sizeof(slot_wrapper)) &&
+        slot_wrapper && IsPtrValid(slot_wrapper))
+    {
+        if (const auto direct = read_weak_object_field(slot_wrapper))
+        {
+            if (get_connection_thread(direct) != nullptr)
+                return direct;
+            fallback = direct;
+        }
+    }
 
-    std::uintptr_t slot_wrapper_self = 0;
-    signal_safe_read(reinterpret_cast<void*>(signalPtr + ConnOffsets::Connection::slot_wrapper_self),
-                     &slot_wrapper_self, sizeof(slot_wrapper_self));
+    if (const auto chained = get_weak_object_via_chain(signalPtr))
+    {
+        if (get_connection_thread(chained) != nullptr)
+            return chained;
+        if (!fallback)
+            fallback = chained;
+    }
 
-    const bool is_self =
-        slot_wrapper_self && IsPtrValid(slot_wrapper_self) && (slot_wrapper == (slot_wrapper_self + 0x18));
+    for (uintptr_t off = 0x08; off <= 0x80; off += 0x08)
+    {
+        std::uintptr_t ptr = 0;
+        if (!signal_safe_read(reinterpret_cast<void*>(signalPtr + off), &ptr, sizeof(ptr)) || !ptr || !IsPtrValid(ptr))
+            continue;
+        if (get_connection_thread(ptr) != nullptr)
+            return ptr;
+        if (const auto w = read_weak_object_field(ptr))
+        {
+            if (get_connection_thread(w) != nullptr)
+                return w;
+            if (!fallback)
+                fallback = w;
+        }
+        std::uintptr_t inner = 0;
+        if (signal_safe_read(reinterpret_cast<void*>(ptr + 0x08), &inner, sizeof(inner)) && inner && IsPtrValid(inner))
+        {
+            if (const auto w2 = read_weak_object_field(inner))
+            {
+                if (get_connection_thread(w2) != nullptr)
+                    return w2;
+                if (!fallback)
+                    fallback = w2;
+            }
+        }
+    }
 
-    if (!is_self)
-        return get_weak_object_via_chain(signalPtr);
-
-    if (const auto direct = read_weak_object_field(slot_wrapper))
-        return direct;
-
-    return get_weak_object_via_chain(signalPtr);
+    return fallback;
 }
 
 static lua_State* get_connection_thread(std::uintptr_t weak_obj)
@@ -270,7 +299,9 @@ static lua_State* get_connection_thread(std::uintptr_t weak_obj)
             continue;
 
         uint8_t tt = 0;
-        if (signal_safe_read(&thread->tt, &tt, sizeof(tt)) && tt == LUA_TTHREAD)
+        global_State* g = nullptr;
+        if (signal_safe_read(&thread->tt, &tt, sizeof(tt)) && tt == LUA_TTHREAD &&
+            signal_safe_read(&thread->global, &g, sizeof(g)) && g && IsPtrValid(reinterpret_cast<uintptr_t>(g)))
             return thread;
     }
 
@@ -454,8 +485,26 @@ static Closure* get_connection_function(std::uintptr_t weak_obj)
     }
     if (function_id <= 0)
     {
-        signal_safe_read(reinterpret_cast<void*>(weak_obj + ConnOffsets::SlotWrapper::function_id), &function_id,
-                         sizeof(function_id));
+        auto cacheIt = g_slot_function_ref_cache.find(weak_obj);
+        if (cacheIt != g_slot_function_ref_cache.end() && cacheIt->second > 0)
+        {
+            if (auto cl = try_get_closure(cacheIt->second))
+                return cl;
+        }
+        for (const uintptr_t off :
+             {ConnOffsets::SlotWrapper::function_id, ConnOffsets::SlotWrapper::function_id_fallback,
+              uintptr_t{0x28}, uintptr_t{0x38}, uintptr_t{0x3C}, uintptr_t{0x40}})
+        {
+            std::int32_t cand = 0;
+            if (signal_safe_read(reinterpret_cast<void*>(weak_obj + off), &cand, sizeof(cand)) && cand > 0)
+            {
+                if (auto cl = try_get_closure(cand))
+                {
+                    g_slot_function_ref_cache[weak_obj] = cand;
+                    return cl;
+                }
+            }
+        }
     }
     if (function_id > 0)
     {
