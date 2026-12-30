@@ -26,6 +26,20 @@ static void SehInvoke(const std::function<void()>& fn)
     }
 }
 
+static int InvokeResumeBody(const Yielded& fn, lua_State* L)
+{
+    __try
+    {
+        return fn(L);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        LOGF("Yielding", "Resume body raised 0x%08lX; resuming with error", GetExceptionCode());
+        lua_pushstring(L, "yielding: resume callback raised a native exception");
+        return 1;
+    }
+}
+
 namespace
 {
 class YieldWorkerPool
@@ -115,6 +129,18 @@ void Yielding::RunYield()
         batch.swap(Shared::YieldQueue);
     }
 
+    struct BatchGuard
+    {
+        BatchGuard()
+        {
+            g_ActiveYieldResumptions.fetch_add(1, std::memory_order_acq_rel);
+        }
+        ~BatchGuard()
+        {
+            g_ActiveYieldResumptions.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    } batchGuard;
+
     while (!batch.empty())
     {
         SehInvoke(batch.front());
@@ -126,11 +152,12 @@ int Yielding::YieldExecution(lua_State* L, const std::function<Yielded()>& Yield
 {
     Execution::RecordYield(L);
     const uint64_t Generation = Shared::StateGeneration.load(std::memory_order_acquire);
-    lua_State* const ExpectedOwner = Shared::ExploitThread;
+    lua_State* const ExpectedOwner = Shared::LoadExploitThread();
+    global_State* const ExpectedGlobal = ExpectedOwner ? ExpectedOwner->global : nullptr;
     // shared->scriptContext points to an interface subobject, while Resume
     // expects the native ScriptContext owner plus its Face offset.
     const uintptr_t ScriptContext = task_scheduler::GetScriptContext(Shared::LastDataModel);
-    if (!ScriptContext)
+    if (!ScriptContext || !ExpectedOwner || !ExpectedGlobal)
         luaL_error(L, "cannot yield without the active ScriptContext");
     lua_pushthread(L);
     int YieldedThreadRef = lua_ref(L, -1);
@@ -142,59 +169,66 @@ int Yielding::YieldExecution(lua_State* L, const std::function<Yielded()>& Yield
     YieldPool().Enqueue(
         [=]()
         {
+            struct ActiveGuard
+            {
+                ~ActiveGuard()
+                {
+                    g_ActiveYieldResumptions.fetch_sub(1, std::memory_order_acq_rel);
+                }
+            } activeGuard;
+
             Yielded ResumeFunction = YieldingClosure();
-            if (Generation != Shared::StateGeneration.load(std::memory_order_acquire))
+            if (Generation != Shared::StateGeneration.load(std::memory_order_acquire) ||
+                Shared::CurrentTeleportState.load(std::memory_order_acquire) != Shared::TeleportState::Ready ||
+                Shared::LoadExploitThread() != ExpectedOwner)
             {
                 // State was reset while the worker ran. Reset cleared the queue
                 // and the old lua_State/registry no longer exists; never hand a
                 // stale L to lua_unref, just let the old state die with it.
                 return;
             }
-            if (Shared::ExploitThread != ExpectedOwner)
-            {
-                g_ActiveYieldResumptions.fetch_sub(1, std::memory_order_acq_rel);
-                return;
-            }
 
-            {
-                std::lock_guard<std::mutex> lock(Shared::YieldQueueMutex);
-                Shared::YieldQueue.emplace(
-                    [=]() -> void
+            std::lock_guard<std::mutex> lock(Shared::YieldQueueMutex);
+            Shared::YieldQueue.emplace(
+                [=]() -> void
+                {
+                    if (Generation != Shared::StateGeneration.load(std::memory_order_acquire) ||
+                        Shared::CurrentTeleportState.load(std::memory_order_acquire) != Shared::TeleportState::Ready ||
+                        Shared::LoadExploitThread() != ExpectedOwner || ScriptContext != Shared::ScriptContext)
                     {
-                        if (Generation != Shared::StateGeneration.load(std::memory_order_acquire))
-                            return;
-                        if (Shared::ExploitThread != ExpectedOwner)
-                        {
-                            g_ActiveYieldResumptions.fetch_sub(1, std::memory_order_acq_rel);
-                            return;
-                        }
-                        RBX::LiveThreadRef YieldingLuaThreadObject{};
-                        YieldingLuaThreadObject.thread = L;
-                        YieldingLuaThreadObject.thread_ref = YieldedThreadRef;
-                        RBX::LiveThreadRef* YieldingLuaThread = &YieldingLuaThreadObject;
+                        return;
+                    }
 
-                        RBX::debugger_result_t YieldState{};
+                    MEMORY_BASIC_INFORMATION mbi{};
+                    if (!VirtualQuery(reinterpret_cast<const void*>(ScriptContext), &mbi, sizeof(mbi)) ||
+                        mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+                    {
+                        return;
+                    }
 
-                        int Results = 0;
-                        __try
-                        {
-                            Results = ResumeFunction(L);
-                        }
-                        __except (EXCEPTION_EXECUTE_HANDLER)
-                        {
-                            LOGF("Yielding", "Resume body raised 0x%08lX; resuming with error", GetExceptionCode());
-                            lua_pushstring(L, "yielding: resume callback raised a native exception");
-                            Results = 1;
-                        }
+                    MEMORY_BASIC_INFORMATION lmbi{};
+                    if (!L || !VirtualQuery(reinterpret_cast<const void*>(L), &lmbi, sizeof(lmbi)) ||
+                        lmbi.State != MEM_COMMIT || (lmbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) ||
+                        L->tt != LUA_TTHREAD || L->global != ExpectedGlobal || lua_status(L) != LUA_YIELD)
+                    {
+                        return;
+                    }
 
-                        Roblox::ScriptContextResume(ScriptContext + Offsets::ExtraSpace::ScriptContextToResume,
-                                                    &YieldState, &YieldingLuaThread, Results, false, nullptr);
+                    RBX::LiveThreadRef YieldingLuaThreadObject{};
+                    YieldingLuaThreadObject.thread = L;
+                    YieldingLuaThreadObject.thread_ref = YieldedThreadRef;
+                    RBX::LiveThreadRef* YieldingLuaThread = &YieldingLuaThreadObject;
 
-                        lua_unref(L, YieldedThreadRef);
-                        g_ActiveYieldResumptions.fetch_sub(1, std::memory_order_acq_rel);
-                        g_LastUserScriptActivityMs.store(GetTickCount64(), std::memory_order_release);
-                    });
-            }
+                    RBX::debugger_result_t YieldState{};
+
+                    int Results = InvokeResumeBody(ResumeFunction, L);
+
+                    Roblox::ScriptContextResume(ScriptContext + Offsets::ExtraSpace::ScriptContextToResume, &YieldState,
+                                                &YieldingLuaThread, Results, false, nullptr);
+
+                    lua_unref(L, YieldedThreadRef);
+                    g_LastUserScriptActivityMs.store(GetTickCount64(), std::memory_order_release);
+                });
         });
 
     return lua_yield(L, NULL);
