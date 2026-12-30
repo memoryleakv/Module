@@ -1600,21 +1600,26 @@ int namecall_hook(lua_State* L)
         EnforceBlockList(L, 1, key);
 
     // Track RenderStep bindings from every state, including game scripts.
-    if (key == "BindToRenderStep")
+    const size_t keyLen = key.size();
+    if (keyLen >= 4)
     {
-        Signals::RecordRenderStepBinding(L);
-        return RecordNamecallResult(L, entryNargs, original_namecall(L));
+        const char c0 = key[0];
+        if (c0 == 'B' && key == "BindToRenderStep")
+        {
+            Signals::RecordRenderStepBinding(L);
+            return RecordNamecallResult(L, entryNargs, original_namecall(L));
+        }
+        if (c0 == 'U' && key == "UnbindFromRenderStep")
+        {
+            Signals::ForgetRenderStepBindingByArg(L);
+            return RecordNamecallResult(L, entryNargs, original_namecall(L));
+        }
+        if ((c0 == 'F' || c0 == 'I' || c0 == 'f' || c0 == 'i') && RemoteSpy::IsEnabled() &&
+            (key == "FireServer" || key == "InvokeServer" || key == "Fire" || key == "Invoke" || key == "fireServer" ||
+             key == "invokeServer" || key == "fire" || key == "invoke") &&
+            lua_isuserdata(L, 1) && SafeHandleOutgoingCall(L, 1, key, 2, entryNargs))
+            return 0;
     }
-    if (key == "UnbindFromRenderStep")
-    {
-        Signals::ForgetRenderStepBindingByArg(L);
-        return RecordNamecallResult(L, entryNargs, original_namecall(L));
-    }
-    if (RemoteSpy::IsEnabled() &&
-        (key == "FireServer" || key == "InvokeServer" || key == "Fire" || key == "Invoke" || key == "fireServer" ||
-         key == "invokeServer" || key == "fire" || key == "invoke") &&
-        lua_isuserdata(L, 1) && SafeHandleOutgoingCall(L, 1, key, 2, entryNargs))
-        return 0;
 
     if (!executorState && !has_hooked_c_closure() && Shared::HiddenGuiPtr.load(std::memory_order_acquire) == 0)
         return RecordNamecallResult(L, entryNargs, original_namecall(L));
@@ -1668,9 +1673,10 @@ int namecall_hook(lua_State* L)
     if (!executorState && !has_hooked_c_closure())
         return RecordNamecallResult(L, entryNargs, original_namecall(L));
 
-    if (executorState)
+    if (executorState && keyLen >= 7)
     {
-        if (key == "GetService" || key == "FindService")
+        const char c0 = key[0];
+        if ((c0 == 'G' && key == "GetService") || (c0 == 'F' && key == "FindService"))
         {
             if (lua_isstring(L, 2))
             {
@@ -1688,7 +1694,7 @@ int namecall_hook(lua_State* L)
             }
         }
 
-        if (push_executor_method(L, key))
+        if ((c0 == 'H' || c0 == 'G') && push_executor_method(L, key))
         {
             Closure* method = clvalue(luaA_toobject(L, -1));
             bool isHooked = false;
@@ -1704,11 +1710,11 @@ int namecall_hook(lua_State* L)
             }
             lua_pop(L, 1);
         }
-        if (key == "HttpGet" || key == "HttpGetAsync")
+        if (c0 == 'H' && (key == "HttpGet" || key == "HttpGetAsync"))
             return RecordNamecallResult(L, entryNargs, module::core::environment::c_http::http_get(L));
-        else if (key == "HttpPost" || key == "HttpPostAsync")
+        else if (c0 == 'H' && (key == "HttpPost" || key == "HttpPostAsync"))
             return RecordNamecallResult(L, entryNargs, module::core::environment::c_http::http_post(L));
-        else if (key == "GetObjects" || key == "GetObjectsAsync")
+        else if (c0 == 'G' && (key == "GetObjects" || key == "GetObjectsAsync"))
             return RecordNamecallResult(L, entryNargs, Miscellaneous::GetObjects(L));
     }
 
