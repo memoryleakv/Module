@@ -806,7 +806,8 @@ static bool is_executor_state(lua_State* L)
     if (Oth::g_trampolineGameThread.load(std::memory_order_acquire) > 0)
         return false;
 
-    if (Shared::ExploitThread && L == Shared::ExploitThread)
+    lua_State* const exploitThread = Shared::LoadExploitThread();
+    if (exploitThread && L == exploitThread)
         return true;
 
     if (!L->userdata)
@@ -837,7 +838,7 @@ static bool is_executor_state(lua_State* L)
     if (data->Capabilities == Shared::MaxCapabilities)
         return true;
 
-    if (Shared::ExploitThread && L == Shared::ExploitThread)
+    if (exploitThread && L == exploitThread)
         return true;
     // Executor-owned closures keep their MaxCapabilities proto marker even
     // after the script lowers its identity, and threads spawned from them run
@@ -1202,7 +1203,7 @@ static void FilterPreloadAsyncList(lua_State* L, int listIdx)
     const int savedSlot = L->cachedslot;
     const int top = lua_gettop(L);
 
-    lua_State* E = Shared::ExploitThread;
+    lua_State* E = Shared::LoadExploitThread();
     if (!E || E->global != L->global)
         E = L;
     lua_State* W = lua_newthread(E);
@@ -1270,7 +1271,9 @@ static void FilterPreloadAsyncList(lua_State* L, int listIdx)
 
 static int PreloadAsync_Hook(lua_State* L)
 {
-    if (!is_executor_state(L) && Shared::HiddenGuiPtr.load(std::memory_order_acquire) != 0 && lua_gettop(L) >= 2 &&
+    if (Shared::CurrentTeleportState.load(std::memory_order_acquire) == Shared::TeleportState::Ready &&
+        Shared::IsInitializedOnGame.load(std::memory_order_acquire) && Shared::LoadRobloxState() &&
+        !is_executor_state(L) && Shared::HiddenGuiPtr.load(std::memory_order_acquire) != 0 && lua_gettop(L) >= 2 &&
         lua_istable(L, 2))
     {
         FilterPreloadAsyncList(L, 2);
@@ -1318,7 +1321,8 @@ static int GuardedServiceLookup(lua_State* L)
 
 int index_hook(lua_State* L)
 {
-    if (!Shared::IsInitializedOnGame || !Shared::RobloxState)
+    if (Shared::CurrentTeleportState.load(std::memory_order_acquire) != Shared::TeleportState::Ready ||
+        !Shared::IsInitializedOnGame.load(std::memory_order_acquire) || !Shared::LoadRobloxState())
         return original_index(L);
 
     if (!is_executor_state(L))
@@ -1407,7 +1411,8 @@ int index_hook(lua_State* L)
 
 int newindex_hook(lua_State* L)
 {
-    if (!Shared::IsInitializedOnGame || !Shared::RobloxState)
+    if (Shared::CurrentTeleportState.load(std::memory_order_acquire) != Shared::TeleportState::Ready ||
+        !Shared::IsInitializedOnGame.load(std::memory_order_acquire) || !Shared::LoadRobloxState())
         return original_newindex(L);
 
     sync_executor_tls_capabilities(L);
@@ -1473,7 +1478,8 @@ static bool SafeHandleOutgoingCall(lua_State* L, int targetIdx, std::string_view
 
 int namecall_hook(lua_State* L)
 {
-    if (!Shared::IsInitializedOnGame || !Shared::RobloxState)
+    if (Shared::CurrentTeleportState.load(std::memory_order_acquire) != Shared::TeleportState::Ready ||
+        !Shared::IsInitializedOnGame.load(std::memory_order_acquire) || !Shared::LoadRobloxState())
         return original_namecall(L);
 
     Closures::RestoreNamecallAtom(L);
@@ -1623,8 +1629,12 @@ int namecall_hook(lua_State* L)
             return RecordNamecallResult(L, entryNargs, Miscellaneous::GetObjects(L));
     }
 
-    if (!Shared::IsInitializedOnGame || !Shared::RobloxState || !has_hooked_c_closure() ||
-        L->global != Shared::RobloxState->global)
+    lua_State* const rbxState = Shared::LoadRobloxState();
+    uintptr_t rbxGlobal = 0;
+    if (Shared::CurrentTeleportState.load(std::memory_order_acquire) != Shared::TeleportState::Ready ||
+        !Shared::IsInitializedOnGame.load(std::memory_order_acquire) || !rbxState || !has_hooked_c_closure() ||
+        !SafeReadPtr(reinterpret_cast<uintptr_t>(&rbxState->global), rbxGlobal) ||
+        L->global != reinterpret_cast<global_State*>(rbxGlobal))
         return RecordNamecallResult(L, entryNargs, original_namecall(L));
     // Executor calls keep the full lookup so every hooked method resolves; game
     // threads skip the registry lookup + pcall unless a hook name can match.
@@ -1761,6 +1771,7 @@ void Hooks::ResetHookState()
         std::unique_lock<std::shared_mutex> lk(g_namecallGateMutex);
         g_namecallGateCache = NamecallHookGateCache{};
     }
+    g_hookedPreloadAsyncClosure = nullptr;
 }
 
 bool IsInstanceNamecallFunction(lua_CFunction function)
