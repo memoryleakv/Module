@@ -1347,10 +1347,10 @@ int index_hook(lua_State* L)
                 lua_pushnil(L);
                 return 1;
             }
-            if (lua_isfunction(L, -1) && lua_isstring(L, 2))
+            if (lua_type(L, -1) == LUA_TFUNCTION && lua_type(L, 2) == LUA_TSTRING && lua_objlen(L, 2) == 12)
             {
                 const char* keyStr = lua_tostring(L, 2);
-                if (keyStr && std::strcmp(keyStr, ("PreloadAsync")) == 0)
+                if (keyStr && std::memcmp(keyStr, ("PreloadAsync"), 12) == 0)
                     EnsurePreloadAsyncHooked(clvalue(luaA_toobject(L, -1)));
             }
         }
@@ -1418,10 +1418,10 @@ int newindex_hook(lua_State* L)
         !Shared::IsInitializedOnGame.load(std::memory_order_acquire) || !Shared::LoadRobloxState())
         return original_newindex(L);
 
-    sync_executor_tls_capabilities(L);
-
     if (!is_executor_state(L) || !lua_isstring(L, 2))
         return original_newindex(L);
+
+    sync_executor_tls_capabilities(L);
 
     size_t len = 0;
     const char* str = lua_tolstring(L, 2, &len);
@@ -1596,18 +1596,6 @@ int namecall_hook(lua_State* L)
             }
         }
 
-        if (IsBlockedService(key))
-        {
-            luaL_error(L, "attempt to access blocked service '%.*s'", static_cast<int>(key.size()), key.data());
-            return 0;
-        }
-
-        if (IsBlockedFunctionFor(L, 1, key))
-        {
-            luaL_error(L, "attempt to access blocked function '%.*s'", static_cast<int>(key.size()), key.data());
-            return 0;
-        }
-
         if (push_executor_method(L, key))
         {
             Closure* method = clvalue(luaA_toobject(L, -1));
@@ -1632,10 +1620,13 @@ int namecall_hook(lua_State* L)
             return RecordNamecallResult(L, entryNargs, Miscellaneous::GetObjects(L));
     }
 
+    if (!has_hooked_c_closure())
+        return RecordNamecallResult(L, entryNargs, original_namecall(L));
+
     lua_State* const rbxState = Shared::LoadRobloxState();
     uintptr_t rbxGlobal = 0;
     if (Shared::CurrentTeleportState.load(std::memory_order_acquire) != Shared::TeleportState::Ready ||
-        !Shared::IsInitializedOnGame.load(std::memory_order_acquire) || !rbxState || !has_hooked_c_closure() ||
+        !Shared::IsInitializedOnGame.load(std::memory_order_acquire) || !rbxState ||
         !SafeReadPtr(reinterpret_cast<uintptr_t>(&rbxState->global), rbxGlobal) ||
         L->global != reinterpret_cast<global_State*>(rbxGlobal))
         return RecordNamecallResult(L, entryNargs, original_namecall(L));
