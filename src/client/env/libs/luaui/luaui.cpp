@@ -523,13 +523,21 @@ int window_tostring(lua_State* L)
     return 1;
 }
 
+void window_dtor(lua_State* L, void* ud)
+{
+    WindowUD* w = static_cast<WindowUD*>(ud);
+    if (!w)
+        return;
+    drop_window_state(L, w);
+    w->~WindowUD();
+}
+
 int window_gc(lua_State* L)
 {
     WindowUD* w = get_window(L, 1);
     if (!w)
         return 0;
     drop_window_state(L, w);
-    w->~WindowUD();
     return 0;
 }
 
@@ -566,7 +574,7 @@ int imgui_create(lua_State* L)
         ++g_openWindows[name];
     }
     ensure_meta(L);
-    WindowUD* w = new (lua_newuserdata(L, sizeof(WindowUD))) WindowUD{name, true};
+    WindowUD* w = new (lua_newuserdatadtor(L, sizeof(WindowUD), window_dtor)) WindowUD{name, true};
     (void)w;
     luaL_getmetatable(L, kWindowMeta);
     lua_setmetatable(L, -2);
@@ -1884,14 +1892,21 @@ int texture_dimension(TextureUD* tex, bool width)
     return width ? it->second->width : it->second->height;
 }
 
-int texture_gc(lua_State* L)
+void texture_dtor(lua_State*, void* ud)
 {
-    TextureUD* tex = get_texture(L, 1);
+    TextureUD* tex = static_cast<TextureUD*>(ud);
     if (tex)
     {
         release_texture(tex);
         tex->~TextureUD();
     }
+}
+
+int texture_gc(lua_State* L)
+{
+    TextureUD* tex = get_texture(L, 1);
+    if (tex)
+        release_texture(tex);
     return 0;
 }
 
@@ -1955,7 +1970,7 @@ int texture_new(lua_State* L)
     if (len == 0 || len > 64ull * 1024 * 1024)
         luaL_argerror(L, 1, "image data must be between 1 byte and 64 MB");
     ensure_texture_meta(L);
-    TextureUD* tex = new (lua_newuserdata(L, sizeof(TextureUD))) TextureUD{};
+    TextureUD* tex = new (lua_newuserdatadtor(L, sizeof(TextureUD), texture_dtor)) TextureUD{};
     tex->alive = true;
     auto rec = std::make_shared<TextureRecord>();
     rec->bytes.assign(bytes, len);

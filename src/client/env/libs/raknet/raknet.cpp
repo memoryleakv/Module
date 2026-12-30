@@ -1706,15 +1706,15 @@ static LuaBitStream* checkBitStream(lua_State* L, int idx = 1)
 {
     return (LuaBitStream*)luaL_checkudata(L, idx, ("RakBitStream"));
 }
-static int bitstream_gc(lua_State* L)
+static void bitstream_dtor(lua_State*, void* ud)
 {
-    LuaBitStream* bs = checkBitStream(L);
-    bs->~LuaBitStream();
-    return 0;
+    LuaBitStream* bs = static_cast<LuaBitStream*>(ud);
+    if (bs)
+        bs->~LuaBitStream();
 }
 int raknet_bitstream_new(lua_State* L)
 {
-    LuaBitStream* bs = (LuaBitStream*)lua_newuserdata(L, sizeof(LuaBitStream));
+    LuaBitStream* bs = (LuaBitStream*)lua_newuserdatadtor(L, sizeof(LuaBitStream), bitstream_dtor);
     new (bs) LuaBitStream();
     luaL_getmetatable(L, ("RakBitStream"));
     lua_setmetatable(L, -2);
@@ -2340,8 +2340,6 @@ void register_lib(lua_State* L)
     }
 
     luaL_newmetatable(L, ("RakBitStream"));
-    lua_pushcfunction(L, bitstream_gc, ("RakBitStream.__gc"));
-    lua_setfield(L, -2, ("__gc"));
     lua_newtable(L);
     Environment->make_table_function(L, ("Write"), raknet_bitstream_write, funcnameinc++);
     Environment->make_table_function(L, ("WriteString"), raknet_bitstream_writestring, funcnameinc++);

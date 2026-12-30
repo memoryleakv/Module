@@ -73,16 +73,15 @@ bool TryBuildProbe(ImFontAtlas& probe, void* data, std::size_t len, float pixelS
     return valid;
 }
 
-int L_DF_Gc(lua_State* L)
+void DrawFontDtor(lua_State*, void* userdata)
 {
-    DrawFontUdata* ud = ToDrawFont(L, 1);
+    auto* ud = static_cast<DrawFontUdata*>(userdata);
     if (ud)
     {
         // The atlas owns the ImFont; only the Lua handle dies here.
         ud->alive = false;
         ud->font = nullptr;
     }
-    return 0;
 }
 
 int L_DF_ToString(lua_State* L)
@@ -407,7 +406,7 @@ int L_DF_Register(lua_State* L)
     }
 
     EnsureDrawFontMetatable(L);
-    DrawFontUdata* ud = static_cast<DrawFontUdata*>(lua_newuserdata(L, sizeof(DrawFontUdata)));
+    DrawFontUdata* ud = static_cast<DrawFontUdata*>(lua_newuserdatadtor(L, sizeof(DrawFontUdata), DrawFontDtor));
     ud->font = font;
     ud->pixelSize = pixelSize;
     ud->alive = true;
@@ -430,9 +429,6 @@ void EnsureDrawFontMetatable(lua_State* L)
 
     lua_pushcfunction(L, L_DF_Index, ("__index"));
     lua_setfield(L, -2, ("__index"));
-
-    lua_pushcfunction(L, L_DF_Gc, ("__gc"));
-    lua_setfield(L, -2, ("__gc"));
 
     lua_pushcfunction(L, L_DF_ToString, ("__tostring"));
     lua_setfield(L, -2, ("__tostring"));
@@ -469,7 +465,7 @@ DrawFontUdata* ToDrawFont(lua_State* L, int idx)
 void PushDrawFont(lua_State* L, ImFont* font, float pixelSize)
 {
     EnsureDrawFontMetatable(L);
-    DrawFontUdata* ud = static_cast<DrawFontUdata*>(lua_newuserdata(L, sizeof(DrawFontUdata)));
+    DrawFontUdata* ud = static_cast<DrawFontUdata*>(lua_newuserdatadtor(L, sizeof(DrawFontUdata), DrawFontDtor));
     ud->font = font;
     ud->pixelSize = pixelSize;
     ud->alive = font != nullptr;

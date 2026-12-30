@@ -37,11 +37,15 @@ static FileItemData* get_item(lua_State* L, int idx)
     return ok ? static_cast<FileItemData*>(ud) : nullptr;
 }
 
-static int item_gc(lua_State* L)
+static void item_dtor(lua_State*, void* ud)
 {
-    FileItemData* d = get_item(L, 1);
+    FileItemData* d = static_cast<FileItemData*>(ud);
     if (d)
         d->~FileItemData();
+}
+
+static int item_gc(lua_State* L)
+{
     return 0;
 }
 
@@ -184,7 +188,7 @@ static void ensure_item_meta(lua_State* L)
 static void push_item(lua_State* L, const std::string& path)
 {
     ensure_item_meta(L);
-    FileItemData* d = new (lua_newuserdata(L, sizeof(FileItemData))) FileItemData{path};
+    FileItemData* d = new (lua_newuserdatadtor(L, sizeof(FileItemData), item_dtor)) FileItemData{path};
     (void)d;
     luaL_getmetatable(L, ("MadiumFileDialogItem"));
     lua_setmetatable(L, -2);
