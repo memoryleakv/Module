@@ -41,6 +41,7 @@ std::recursive_mutex g_othStateMutex;
 // Counter, not a flag: concurrent/nested trampoline calls must not clear
 // an outer call's game-thread state before checkcaller observes it.
 std::atomic<int> g_trampolineGameThread{0};
+std::atomic<int> g_activeHookThreadCount{0};
 struct FakeFrameInfo
 {
     std::string name;
@@ -525,7 +526,8 @@ static void hlclean(lua_State* L, lua_State* hl)
             lua_unref(ri->second.state, ri->second.ref);
         g_pr.erase(ri);
     }
-    g_hp.erase(hl);
+    if (g_hp.erase(hl) > 0)
+        g_activeHookThreadCount.fetch_sub(1, std::memory_order_release);
     auto cri = g_cbRef.find(hl);
     if (cri != g_cbRef.end())
     {
@@ -782,7 +784,8 @@ static int H_impl(lua_State* L)
     }
     if (snc)
         hl->namecall = snc;
-    g_hp[hl] = L;
+    if (g_hp.emplace(hl, L).second)
+        g_activeHookThreadCount.fetch_add(1, std::memory_order_release);
     if (hi->second.size() > 1)
     {
         g_cb[hl] = make_chain_closure(hl, self, static_cast<int>(hi->second.size()) - 1);
@@ -1858,6 +1861,7 @@ void ResetLibrary()
     g_othGeneration.fetch_add(1, std::memory_order_acq_rel);
     g_inTrampoline.store(0, std::memory_order_release);
     g_trampolineGameThread.store(0, std::memory_order_release);
+    g_activeHookThreadCount.store(0, std::memory_order_release);
     s_pg.inv();
     g_hf = nullptr;
     g_oc.clear();
