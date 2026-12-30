@@ -1,6 +1,7 @@
-﻿#include "client/env/libs/misc/misc.hpp"
+#include "client/env/libs/misc/misc.hpp"
 
 #include "client/env/env.hpp"
+#include "client/env/hooks/hooks.hpp"
 #include "client/env/libs/closures/closures.hpp"
 #include "client/env/libs/http/http.hpp"
 #include "client/env/libs/misc/decompiler_options.hpp"
@@ -10,12 +11,12 @@
 #include "core/diagnostics/log.hpp"
 #include "core/embed/embedded_scripts.hpp"
 #include "core/execution/execution.hpp"
+#include "core/features/feature_gates.hpp"
 #include "core/globals.hpp"
 #include "core/roblox/offsets/fflags.hpp"
 #include "core/saveinstance_config.hpp"
 #include "core/scheduler/scheduler.hpp"
 #include "core/trust/build_identity.hpp"
-#include "renderer/graphics.hpp"
 #include "renderer/ui/ui.hpp"
 #include "utils/utils.hpp"
 
@@ -59,6 +60,8 @@ int SetIdentity(lua_State* L)
     if (lua_type(L, 1) != LUA_TNUMBER)
         luaL_typeerrorL(L, 1, lua_typename(L, LUA_TNUMBER));
     int identity = (int)lua_tointeger(L, 1);
+    if (identity < 7)
+        Shared::HasLoweredIdentityThread.store(true, std::memory_order_release);
     task_scheduler::SetThreadCapabilities(L, identity, identity == 8 ? MaxCapabilities : identity);
     return 0;
 }
@@ -72,6 +75,10 @@ int setthreadidentity(lua_State* L)
     if (identity >= 7)
     {
         caps = MaxCapabilities;
+    }
+    else
+    {
+        Shared::HasLoweredIdentityThread.store(true, std::memory_order_release);
     }
     L->userdata->Identity = identity;
     L->userdata->Capabilities = caps;
@@ -128,6 +135,12 @@ int getgenv(lua_State* L)
 }
 int identifyexecutor(lua_State* L)
 {
+    if (FeatureGates::SpoofPotassiumEnabled())
+    {
+        lua_pushstring(L, ("Potassium"));
+        lua_pushstring(L, ("v2.3.0"));
+        return 2;
+    }
     lua_pushstring(L, ModuleInfo::ExecutorName);
     const std::string version = BuildIdentity::VersionWithBuild();
     lua_pushlstring(L, version.data(), version.size());
@@ -135,128 +148,7 @@ int identifyexecutor(lua_State* L)
 }
 int getexecutorname(lua_State* L)
 {
-    lua_pushstring(L, ModuleInfo::ExecutorName);
-    return 1;
-}
-int getattributes(lua_State* L)
-{
-    luaL_checkany(L, 1);
-    lua_pushvalue(L, 1);
-    lua_getfield(L, -1, "GetAttributes");
-    lua_remove(L, -2);
-    if (!lua_isfunction(L, -1))
-    {
-        lua_settop(L, 0);
-        lua_newtable(L);
-        return 1;
-    }
-    lua_pushvalue(L, 1);
-    if (lua_pcall(L, 1, 1, 0) != LUA_OK || !lua_istable(L, -1))
-    {
-        lua_settop(L, 0);
-        lua_newtable(L);
-    }
-    return 1;
-}
-int getrenderpropvalue(lua_State* L)
-{
-    luaL_checkany(L, 1);
-    luaL_checkany(L, 2);
-    lua_pushvalue(L, 2);
-    lua_gettable(L, 1);
-    return 1;
-}
-
-static HWND orion_target_window()
-{
-    HWND h = FindWindowA(nullptr, ("Roblox"));
-    if (!h)
-        h = FindWindowA(nullptr, ("RobloxPlayerBeta"));
-    if (!h)
-        h = GetForegroundWindow();
-    return h;
-}
-int getwindowtitle(lua_State* L)
-{
-    char buf[256]{};
-    HWND h = orion_target_window();
-    if (h)
-        GetWindowTextA(h, buf, 255);
-    lua_pushstring(L, buf);
-    return 1;
-}
-int setwindowtitle(lua_State* L)
-{
-    const char* s = luaL_checkstring(L, 1);
-    HWND h = orion_target_window();
-    if (h)
-        SetWindowTextA(h, s);
-    return 0;
-}
-int setwindowicon(lua_State* L)
-{
-    const char* path = luaL_optstring(L, 1, "");
-    HWND h = orion_target_window();
-    if (!h)
-        return 0;
-    HICON icon = (HICON)LoadImageA(nullptr, path, IMAGE_ICON, 0, 0, LR_LOADFROMFILE);
-    if (icon)
-        SendMessageA(h, WM_SETICON, ICON_SMALL, (LPARAM)icon);
-    return 0;
-}
-int getmousestate(lua_State* L)
-{
-    POINT p{};
-    GetCursorPos(&p);
-    lua_pushnumber(L, (double)p.x);
-    lua_pushnumber(L, (double)p.y);
-    return 2;
-}
-int setmousestate(lua_State* L)
-{
-    const int x = (int)luaL_checknumber(L, 1);
-    const int y = (int)luaL_checknumber(L, 2);
-    SetCursorPos(x, y);
-    return 0;
-}
-int iskeydown(lua_State* L)
-{
-    const int key = (int)luaL_checknumber(L, 1);
-    lua_pushboolean(L, (GetAsyncKeyState(key) & 0x8000) != 0);
-    return 1;
-}
-int iskeytoggled(lua_State* L)
-{
-    const int key = (int)luaL_checknumber(L, 1);
-    lua_pushboolean(L, (GetAsyncKeyState(key) & 1) != 0);
-    return 1;
-}
-int getcurrentline(lua_State* L)
-{
-    lua_Debug ar{};
-    const int level = (int)luaL_optinteger(L, 1, 2);
-    if (lua_getinfo(L, level, "l", &ar))
-        lua_pushinteger(L, ar.currentline);
-    else
-        lua_pushinteger(L, -1);
-    return 1;
-}
-int getuserdatatag(lua_State* L)
-{
-    luaL_checkany(L, 1);
-    lua_pushinteger(L, lua_userdatatag(L, 1));
-    return 1;
-}
-int getresumethread(lua_State* L)
-{
-    lua_pushthread(L);
-    return 1;
-}
-
-int getfingerprint(lua_State* L)
-{
-    const std::string id = std::string(ModuleInfo::ExecutorName) + "/" + BuildIdentity::VersionWithBuild();
-    lua_pushlstring(L, id.data(), id.size());
+    lua_pushstring(L, FeatureGates::SpoofPotassiumEnabled() ? ("Potassium") : ModuleInfo::ExecutorName);
     return 1;
 }
 int GetObjects(lua_State* L)
@@ -282,7 +174,21 @@ int GetObjects(lua_State* L)
         return 0;
     }
     lua_remove(L, -2);
-    lua_getfield(L, -1, ("LoadLocalAsset"));
+    if (original_index)
+    {
+        lua_pushcfunction(L, original_index, ("original_index"));
+        lua_pushvalue(L, -2);
+        lua_pushstring(L, ("LoadLocalAsset"));
+        if (lua_pcall(L, 2, 1, 0) != LUA_OK)
+        {
+            lua_pop(L, 1);
+            lua_pushnil(L);
+        }
+    }
+    else
+    {
+        lua_getfield(L, -1, ("LoadLocalAsset"));
+    }
     if (!lua_isfunction(L, -1))
     {
         lua_pop(L, 2);
@@ -349,12 +255,7 @@ namespace FFlagAccess
 {
 inline bool SafeRead(uintptr_t addr, void* out, size_t size)
 {
-    if (!addr || !out || !size)
-        return false;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)) == 0)
-        return false;
-    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+    if (!addr || !out || !size || !Reflection::can_read(addr, size))
         return false;
     __try
     {
@@ -692,17 +593,7 @@ inline const DirectFFlag* FindDirectFFlag(const std::string& rawName)
 int setfflag(lua_State* L)
 {
     const char* name = luaL_checkstring(L, 1);
-    std::string numBuf;
-    const char* value = nullptr;
-    if (lua_isboolean(L, 2))
-        value = lua_toboolean(L, 2) ? "true" : "false";
-    else if (lua_type(L, 2) == LUA_TNUMBER)
-    {
-        numBuf = std::to_string(lua_tointeger(L, 2));
-        value = numBuf.c_str();
-    }
-    else
-        value = luaL_checkstring(L, 2);
+    const char* value = lua_isboolean(L, 2) ? (lua_toboolean(L, 2) ? "true" : "false") : luaL_checkstring(L, 2);
     FFlagAccess::FlagEntry entry{};
     if (FFlagAccess::FindFlagEntry(name, entry))
     {
@@ -844,129 +735,6 @@ int getbuildinfo(lua_State* L)
     lua_setfield(L, -2, "intact");
     return 1;
 }
-// --- Time (Duration / Stopwatch) ------------------------------------
-static std::atomic<bool> g_callTraceEnabled{false};
-static std::atomic<bool> g_captureExcluded{false};
-
-int calltrace(lua_State* L)
-{
-    if (!lua_isnoneornil(L, 1))
-    {
-        luaL_checktype(L, 1, LUA_TBOOLEAN);
-        g_callTraceEnabled.store(lua_toboolean(L, 1) != 0, std::memory_order_relaxed);
-    }
-    lua_pushboolean(L, g_callTraceEnabled.load(std::memory_order_relaxed));
-    return 1;
-}
-
-int calltracemark(lua_State* L)
-{
-    const char* tag = luaL_optstring(L, 1, "");
-    LOGF("CallTrace", "mark %s", tag ? tag : "");
-    return 0;
-}
-
-int set_capture_excluded(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TBOOLEAN);
-    const bool excluded = lua_toboolean(L, 1) != 0;
-    g_captureExcluded.store(excluded, std::memory_order_relaxed);
-    if (HWND hwnd = module::core::graphics::graphics ? module::core::graphics::graphics->window_handle : nullptr)
-    {
-        constexpr DWORD kWdaExcludeFromCapture = 0x00000011u;
-        if (!SetWindowDisplayAffinity(hwnd, excluded ? kWdaExcludeFromCapture : 0))
-            SetWindowDisplayAffinity(hwnd, excluded ? 0x00000001u : 0);
-    }
-    return 0;
-}
-
-int is_capture_excluded(lua_State* L)
-{
-    lua_pushboolean(L, g_captureExcluded.load(std::memory_order_relaxed));
-    return 1;
-}
-
-int createmodule(lua_State* L)
-{
-    lua_getglobal(L, "game");
-    lua_getfield(L, -1, "CoreGui");
-    lua_getfield(L, -1, "RobloxGui");
-    lua_getfield(L, -1, "Modules");
-    lua_getfield(L, -1, "Common");
-    lua_getfield(L, -1, "CommonUtil");
-    lua_getfield(L, -1, "Clone");
-    lua_pushvalue(L, -2);
-    if (lua_pcall(L, 1, 1, 0) != LUA_OK)
-    {
-        lua_pop(L, 1);
-        luaL_error(L, "Failed To Clone");
-        return 0;
-    }
-    lua_pushstring(L, "Name");
-    lua_pushstring(L, "Constants");
-    lua_settable(L, -3);
-    lua_pushstring(L, "Parent");
-    lua_pushvalue(L, 5);
-    lua_settable(L, -3);
-    return 1;
-}
-
-int create_toast(lua_State* L)
-{
-    std::string title = "Orion";
-    std::string content;
-    if (lua_istable(L, 1))
-    {
-        lua_getfield(L, 1, "title");
-        if (!lua_isstring(L, -1))
-        {
-            lua_pop(L, 1);
-            lua_getfield(L, 1, "Title");
-        }
-        if (lua_isstring(L, -1))
-            title = lua_tostring(L, -1);
-        lua_pop(L, 1);
-        lua_getfield(L, 1, "content");
-        if (!lua_isstring(L, -1))
-        {
-            lua_pop(L, 1);
-            lua_getfield(L, 1, "Content");
-        }
-        if (!lua_isstring(L, -1))
-        {
-            lua_pop(L, 1);
-            lua_getfield(L, 1, "text");
-        }
-        if (!lua_isstring(L, -1))
-        {
-            lua_pop(L, 1);
-            lua_getfield(L, 1, "Text");
-        }
-        if (!lua_isstring(L, -1))
-        {
-            lua_pop(L, 1);
-            lua_getfield(L, 1, "message");
-        }
-        if (!lua_isstring(L, -1))
-        {
-            lua_pop(L, 1);
-            lua_getfield(L, 1, "Message");
-        }
-        if (lua_isstring(L, -1))
-            content = lua_tostring(L, -1);
-        lua_pop(L, 1);
-    }
-    else
-    {
-        if (lua_isstring(L, 1))
-            title = lua_tostring(L, 1);
-        if (lua_isstring(L, 2))
-            content = lua_tostring(L, 2);
-    }
-    LOGF("Toast", "[%s] %s", title.c_str(), content.c_str());
-    return 0;
-}
-
 int get_process_identifier(lua_State* L)
 {
     lua_pushinteger(L, static_cast<int>(GetCurrentProcessId()));
@@ -1145,7 +913,7 @@ static std::string DecompileWithHeader(const std::string& bytecode, const std::s
     source = ApplyDecompilerFormatting(source, formatting);
     const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     char header[96];
-    std::snprintf(header, sizeof(header), "-- Decompiled by Orion in %.1fs\n\n", elapsed);
+    std::snprintf(header, sizeof(header), "-- Decompiled by Haze in %.1fs\n\n", elapsed);
     return std::string(header) + source;
 }
 
@@ -2289,24 +2057,15 @@ int saveinstance(lua_State* L)
         }
         else
         {
-            // Non-yieldable context: run the same serializer to completion but
-            // bound the stall so a huge/pathological place cannot freeze the
-            // game thread inside the step hook for minutes.
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            // Non-yieldable context: run the same serializer to completion.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::hours(1);
             while (!task->finished)
             {
                 rbxl_advance_save(*task, deadline);
-                if (std::chrono::steady_clock::now() >= deadline)
-                    break;
                 Sleep(1);
             }
             save_progress::hide();
             g_saveActive.store(false);
-            if (!task->finished)
-            {
-                luaL_error(L, "saveinstance timed out in a non-yieldable context");
-                return 0;
-            }
             if (task->resultIsString)
                 lua_pushlstring(L, task->resultString.data(), task->resultString.size());
             else
@@ -2441,10 +2200,16 @@ static void PushUnhookedClosure(lua_State* L, int idx)
     if (lua_isfunction(L, idx))
     {
         Closure* cl = clvalue(luaA_toobject(L, idx));
-        auto it = Closures::HookRecords.find(cl);
-        if (it != Closures::HookRecords.end() && it->second.OriginalRef != LUA_NOREF)
+        int origRef = LUA_NOREF;
         {
-            lua_getref(L, it->second.OriginalRef);
+            std::shared_lock<std::shared_mutex> lk(Closures::HookRecordsMutex);
+            auto it = Closures::HookRecords.find(cl);
+            if (it != Closures::HookRecords.end())
+                origRef = it->second.OriginalRef;
+        }
+        if (origRef != LUA_NOREF)
+        {
+            lua_getref(L, origRef);
             return;
         }
     }
@@ -3134,10 +2899,6 @@ static const ApiMetaEntry kApiMeta[] = {
      "Marks a function environment as untouched."},
     {"debug.setname", "debug.setname(fn: function, name: string): nil", "Renames a function's debug name."},
     {"debug.setinfo", "debug.setinfo(fn: function, info: table): nil", "Writes debug info fields on a function."},
-    {"setspoofsource", "setspoofsource(target: function|number|ProtoProxy, source: string?): boolean",
-     "Overrides the chunk source reported by debug.info/getinfo/callstack; nil clears it."},
-    {"getspoofsource", "getspoofsource(target?: function|number|ProtoProxy): string?",
-     "Returns the source currently spoofed for a chunk, or nil when none is set."},
     {"debug.validlevel", "debug.validlevel(level: number): boolean", "Checks whether a stack level is valid."},
     {"debug.isvalidlevel", "debug.isvalidlevel(level: number): boolean", "Alias of debug.validlevel."},
     {"debug.getcallstack", "debug.getcallstack(level?: number): table", "Returns call stack entries from a level."},
@@ -3219,642 +2980,6 @@ int is_luau(lua_State* L)
     return 1;
 }
 
-static int getosinfo(lua_State* L)
-{
-    SYSTEM_INFO si{};
-    GetNativeSystemInfo(&si);
-    lua_newtable(L);
-    lua_pushstring(L, "Windows");
-    lua_setfield(L, -2, "os");
-    lua_pushstring(L, si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 ? "x64" : "x86");
-    lua_setfield(L, -2, "arch");
-    lua_pushinteger(L, static_cast<int>(si.dwNumberOfProcessors));
-    lua_setfield(L, -2, "threads");
-    return 1;
-}
-
-static int getuptime(lua_State* L)
-{
-    static const ULONGLONG s_startMs = GetTickCount64();
-    const double sec = static_cast<double>(GetTickCount64() - s_startMs) / 1000.0;
-    lua_pushnumber(L, sec);
-    return 1;
-}
-
-static int getmemoryusage(lua_State* L)
-{
-    const int kb = lua_gc(L, LUA_GCCOUNT, 0);
-    const int rem = lua_gc(L, LUA_GCCOUNTB, 0);
-    lua_newtable(L);
-    lua_pushnumber(L, static_cast<double>(kb) + static_cast<double>(rem) / 1024.0);
-    lua_setfield(L, -2, "lua_kb");
-    return 1;
-}
-
-static int getscreenresolution(lua_State* L)
-{
-    lua_pushinteger(L, GetSystemMetrics(SM_CXSCREEN));
-    lua_pushinteger(L, GetSystemMetrics(SM_CYSCREEN));
-    return 2;
-}
-
-static int getmonotonictime(lua_State* L)
-{
-    LARGE_INTEGER freq{};
-    LARGE_INTEGER now{};
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&now);
-    const double sec = freq.QuadPart > 0 ? static_cast<double>(now.QuadPart) / static_cast<double>(freq.QuadPart) : 0.0;
-    lua_pushnumber(L, sec);
-    return 1;
-}
-
-static int formatbytes(lua_State* L)
-{
-    double bytes = luaL_checknumber(L, 1);
-    if (bytes < 0)
-        bytes = 0;
-    static const char* const kUnits[] = {"B", "KB", "MB", "GB", "TB"};
-    int unit = 0;
-    while (bytes >= 1024.0 && unit < 4)
-    {
-        bytes /= 1024.0;
-        ++unit;
-    }
-    char buf[64];
-    if (unit == 0)
-        std::snprintf(buf, sizeof(buf), "%.0f B", bytes);
-    else
-        std::snprintf(buf, sizeof(buf), "%.2f %s", bytes, kUnits[unit]);
-    lua_pushstring(L, buf);
-    return 1;
-}
-
-static int formatduration(lua_State* L)
-{
-    long long total = static_cast<long long>(luaL_checknumber(L, 1));
-    if (total < 0)
-        total = 0;
-    const long long h = total / 3600;
-    const long long m = (total % 3600) / 60;
-    const long long s = total % 60;
-    char buf[64];
-    if (h > 0)
-        std::snprintf(buf, sizeof(buf), "%lldh %02lldm %02llds", h, m, s);
-    else if (m > 0)
-        std::snprintf(buf, sizeof(buf), "%lldm %02llds", m, s);
-    else
-        std::snprintf(buf, sizeof(buf), "%llds", s);
-    lua_pushstring(L, buf);
-    return 1;
-}
-
-static void DeepCloneImpl(lua_State* L, int srcIdx, int seenIdx)
-{
-    srcIdx = lua_absindex(L, srcIdx);
-    if (!lua_istable(L, srcIdx))
-    {
-        lua_pushvalue(L, srcIdx);
-        return;
-    }
-    lua_pushvalue(L, srcIdx);
-    lua_rawget(L, seenIdx);
-    if (!lua_isnil(L, -1))
-        return;
-    lua_pop(L, 1);
-    lua_newtable(L);
-    const int dstIdx = lua_gettop(L);
-    lua_pushvalue(L, srcIdx);
-    lua_pushvalue(L, dstIdx);
-    lua_rawset(L, seenIdx);
-    lua_pushnil(L);
-    while (lua_next(L, srcIdx) != 0)
-    {
-        DeepCloneImpl(L, -2, seenIdx);
-        DeepCloneImpl(L, -2, seenIdx);
-        lua_rawset(L, dstIdx);
-        lua_pop(L, 1);
-    }
-    if (lua_getmetatable(L, srcIdx))
-        lua_setmetatable(L, dstIdx);
-}
-
-static int deepclone(lua_State* L)
-{
-    luaL_checkany(L, 1);
-    if (!lua_istable(L, 1))
-    {
-        lua_pushvalue(L, 1);
-        return 1;
-    }
-    lua_newtable(L);
-    const int seenIdx = lua_gettop(L);
-    DeepCloneImpl(L, 1, seenIdx);
-    return 1;
-}
-
-static void DeepFreezeImpl(lua_State* L, int tblIdx, int seenIdx)
-{
-    tblIdx = lua_absindex(L, tblIdx);
-    if (!lua_istable(L, tblIdx))
-        return;
-    lua_pushvalue(L, tblIdx);
-    lua_rawget(L, seenIdx);
-    if (!lua_isnil(L, -1))
-    {
-        lua_pop(L, 1);
-        return;
-    }
-    lua_pop(L, 1);
-    lua_pushvalue(L, tblIdx);
-    lua_pushboolean(L, 1);
-    lua_rawset(L, seenIdx);
-    lua_pushnil(L);
-    while (lua_next(L, tblIdx) != 0)
-    {
-        if (lua_istable(L, -1))
-            DeepFreezeImpl(L, -1, seenIdx);
-        lua_pop(L, 1);
-    }
-    lua_setreadonly(L, tblIdx, 1);
-}
-
-static int deepfreeze(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TTABLE);
-    lua_newtable(L);
-    const int seenIdx = lua_gettop(L);
-    DeepFreezeImpl(L, 1, seenIdx);
-    lua_pop(L, 1);
-    lua_pushvalue(L, 1);
-    return 1;
-}
-
-static int tableinvert(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TTABLE);
-    lua_newtable(L);
-    lua_pushnil(L);
-    while (lua_next(L, 1) != 0)
-    {
-        if (!lua_isnil(L, -1))
-        {
-            lua_pushvalue(L, -1);
-            lua_pushvalue(L, -3);
-            lua_rawset(L, -5);
-        }
-        lua_pop(L, 1);
-    }
-    return 1;
-}
-
-static int tableisarray(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TTABLE);
-    int len = lua_objlen(L, 1);
-    int count = 0;
-    lua_pushnil(L);
-    while (lua_next(L, 1) != 0)
-    {
-        ++count;
-        if (!lua_isnumber(L, -2))
-        {
-            lua_pop(L, 2);
-            lua_pushboolean(L, 0);
-            return 1;
-        }
-        double k = lua_tonumber(L, -2);
-        if (k < 1 || k > len || k != static_cast<int>(k))
-        {
-            lua_pop(L, 2);
-            lua_pushboolean(L, 0);
-            return 1;
-        }
-        lua_pop(L, 1);
-    }
-    lua_pushboolean(L, count == len);
-    return 1;
-}
-
-static int tablecontains(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TTABLE);
-    luaL_checkany(L, 2);
-    lua_pushnil(L);
-    while (lua_next(L, 1) != 0)
-    {
-        if (lua_equal(L, -1, 2))
-        {
-            lua_pop(L, 2);
-            lua_pushboolean(L, 1);
-            return 1;
-        }
-        lua_pop(L, 1);
-    }
-    lua_pushboolean(L, 0);
-    return 1;
-}
-
-static int tablefind(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TTABLE);
-    luaL_checkany(L, 2);
-    lua_pushnil(L);
-    while (lua_next(L, 1) != 0)
-    {
-        if (lua_equal(L, -1, 2))
-        {
-            lua_pop(L, 1);
-            return 1;
-        }
-        lua_pop(L, 1);
-    }
-    lua_pushnil(L);
-    return 1;
-}
-
-static void TableFlattenImpl(lua_State* L, int tblIdx, int outIdx, int& outPos, int depth)
-{
-    if (depth > 32)
-        return;
-    const int n = lua_objlen(L, tblIdx);
-    for (int i = 1; i <= n; ++i)
-    {
-        lua_rawgeti(L, tblIdx, i);
-        if (lua_istable(L, -1) && depth < 32)
-        {
-            const int subIdx = lua_gettop(L);
-            TableFlattenImpl(L, subIdx, outIdx, outPos, depth + 1);
-            lua_pop(L, 1);
-        }
-        else
-        {
-            lua_rawseti(L, outIdx, ++outPos);
-        }
-    }
-}
-
-static int tableflatten(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TTABLE);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    int outPos = 0;
-    TableFlattenImpl(L, 1, outIdx, outPos, 0);
-    return 1;
-}
-
-static int tableunique(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TTABLE);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_newtable(L);
-    const int seenIdx = lua_gettop(L);
-    const int n = lua_objlen(L, 1);
-    int outPos = 0;
-    for (int i = 1; i <= n; ++i)
-    {
-        lua_rawgeti(L, 1, i);
-        if (!lua_isnil(L, -1))
-        {
-            lua_pushvalue(L, -1);
-            lua_rawget(L, seenIdx);
-            const bool seen = !lua_isnil(L, -1);
-            lua_pop(L, 1);
-            if (!seen)
-            {
-                lua_pushvalue(L, -1);
-                lua_pushboolean(L, 1);
-                lua_rawset(L, seenIdx);
-                lua_rawseti(L, outIdx, ++outPos);
-                continue;
-            }
-        }
-        lua_pop(L, 1);
-    }
-    lua_pop(L, 1);
-    return 1;
-}
-
-static int tablechunk(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TTABLE);
-    const int size = luaL_checkinteger(L, 2);
-    if (size < 1)
-        luaL_argerror(L, 2, "chunk size must be >= 1");
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    const int n = lua_objlen(L, 1);
-    int chunkPos = 0;
-    for (int i = 1; i <= n; i += size)
-    {
-        lua_newtable(L);
-        const int subIdx = lua_gettop(L);
-        int subPos = 0;
-        for (int j = i; j < i + size && j <= n; ++j)
-        {
-            lua_rawgeti(L, 1, j);
-            lua_rawseti(L, subIdx, ++subPos);
-        }
-        lua_rawseti(L, outIdx, ++chunkPos);
-    }
-    return 1;
-}
-
-static int strtrim(lua_State* L)
-{
-    size_t len = 0;
-    const char* s = luaL_checklstring(L, 1, &len);
-    size_t start = 0;
-    while (start < len && std::isspace(static_cast<unsigned char>(s[start])))
-        ++start;
-    size_t end = len;
-    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1])))
-        --end;
-    lua_pushlstring(L, s + start, end - start);
-    return 1;
-}
-
-static int strsplit(lua_State* L)
-{
-    size_t len = 0, sepLen = 0;
-    const char* s = luaL_checklstring(L, 1, &len);
-    const char* sep = luaL_optlstring(L, 2, ",", &sepLen);
-    lua_newtable(L);
-    const std::string_view sv(s, len);
-    const std::string_view sepv(sep, sepLen);
-    int idx = 0;
-    if (sepv.empty())
-    {
-        for (size_t i = 0; i < len; ++i)
-        {
-            lua_pushlstring(L, s + i, 1);
-            lua_rawseti(L, -2, ++idx);
-        }
-        return 1;
-    }
-    size_t pos = 0;
-    for (;;)
-    {
-        const size_t found = sv.find(sepv, pos);
-        if (found == std::string_view::npos)
-        {
-            lua_pushlstring(L, sv.data() + pos, sv.size() - pos);
-            lua_rawseti(L, -2, ++idx);
-            break;
-        }
-        lua_pushlstring(L, sv.data() + pos, found - pos);
-        lua_rawseti(L, -2, ++idx);
-        pos = found + sepv.size();
-    }
-    return 1;
-}
-
-static int strstartswith(lua_State* L)
-{
-    size_t len = 0, pfxLen = 0;
-    const char* s = luaL_checklstring(L, 1, &len);
-    const char* pfx = luaL_checklstring(L, 2, &pfxLen);
-    lua_pushboolean(L, len >= pfxLen && std::memcmp(s, pfx, pfxLen) == 0);
-    return 1;
-}
-
-static int strendswith(lua_State* L)
-{
-    size_t len = 0, sfxLen = 0;
-    const char* s = luaL_checklstring(L, 1, &len);
-    const char* sfx = luaL_checklstring(L, 2, &sfxLen);
-    lua_pushboolean(L, len >= sfxLen && std::memcmp(s + (len - sfxLen), sfx, sfxLen) == 0);
-    return 1;
-}
-
-static int strreplace(lua_State* L)
-{
-    size_t len = 0, fromLen = 0, toLen = 0;
-    const char* s = luaL_checklstring(L, 1, &len);
-    const char* from = luaL_checklstring(L, 2, &fromLen);
-    const char* to = luaL_checklstring(L, 3, &toLen);
-    if (fromLen == 0)
-    {
-        lua_pushlstring(L, s, len);
-        return 1;
-    }
-    const std::string_view sv(s, len);
-    const std::string_view fromv(from, fromLen);
-    std::string out;
-    out.reserve(len);
-    size_t pos = 0;
-    while (pos < sv.size())
-    {
-        const size_t found = sv.find(fromv, pos);
-        if (found == std::string_view::npos)
-        {
-            out.append(sv.substr(pos));
-            break;
-        }
-        out.append(sv.substr(pos, found - pos));
-        out.append(to, toLen);
-        pos = found + fromLen;
-    }
-    lua_pushlstring(L, out.data(), out.size());
-    return 1;
-}
-
-static int gettimezone(lua_State* L)
-{
-    TIME_ZONE_INFORMATION tzi{};
-    GetTimeZoneInformation(&tzi);
-    char name[64]{};
-    WideCharToMultiByte(CP_UTF8, 0, tzi.StandardName, -1, name, sizeof(name), nullptr, nullptr);
-    lua_newtable(L);
-    lua_pushstring(L, name);
-    lua_setfield(L, -2, "name");
-    lua_pushinteger(L, -static_cast<int>(tzi.Bias));
-    lua_setfield(L, -2, "utc_offset_minutes");
-    return 1;
-}
-
-static int getcpucount(lua_State* L)
-{
-    SYSTEM_INFO si{};
-    GetNativeSystemInfo(&si);
-    lua_pushinteger(L, static_cast<int>(si.dwNumberOfProcessors));
-    return 1;
-}
-
-static int getmonitorcount(lua_State* L)
-{
-    lua_pushinteger(L, GetSystemMetrics(SM_CMONITORS));
-    return 1;
-}
-
-static int getprocessuptime(lua_State* L)
-{
-    FILETIME createTime{}, exitTime{}, kernelTime{}, userTime{}, nowTime{};
-    if (!GetProcessTimes(GetCurrentProcess(), &createTime, &exitTime, &kernelTime, &userTime))
-    {
-        lua_pushnumber(L, 0.0);
-        return 1;
-    }
-    GetSystemTimeAsFileTime(&nowTime);
-    ULARGE_INTEGER c{}, n{};
-    c.LowPart = createTime.dwLowDateTime;
-    c.HighPart = createTime.dwHighDateTime;
-    n.LowPart = nowTime.dwLowDateTime;
-    n.HighPart = nowTime.dwHighDateTime;
-    const double sec = (n.QuadPart >= c.QuadPart) ? static_cast<double>(n.QuadPart - c.QuadPart) / 10000000.0 : 0.0;
-    lua_pushnumber(L, sec);
-    return 1;
-}
-
-static bool DeepEqualImpl(lua_State* L, int idxA, int idxB, int seenIdx)
-{
-    idxA = lua_absindex(L, idxA);
-    idxB = lua_absindex(L, idxB);
-    if (lua_rawequal(L, idxA, idxB))
-        return true;
-    const int ta = lua_type(L, idxA);
-    const int tb = lua_type(L, idxB);
-    if (ta != tb)
-        return false;
-    if (ta != LUA_TTABLE)
-        return lua_equal(L, idxA, idxB) != 0;
-    lua_pushvalue(L, idxA);
-    lua_rawget(L, seenIdx);
-    if (!lua_isnil(L, -1))
-    {
-        const bool same = lua_rawequal(L, -1, idxB) != 0;
-        lua_pop(L, 1);
-        return same;
-    }
-    lua_pop(L, 1);
-    lua_pushvalue(L, idxA);
-    lua_pushvalue(L, idxB);
-    lua_rawset(L, seenIdx);
-    lua_pushnil(L);
-    while (lua_next(L, idxA) != 0)
-    {
-        lua_pushvalue(L, -2);
-        lua_rawget(L, idxB);
-        if (lua_isnil(L, -1) || !DeepEqualImpl(L, -2, -1, seenIdx))
-        {
-            lua_pop(L, 3);
-            return false;
-        }
-        lua_pop(L, 2);
-    }
-    lua_pushnil(L);
-    while (lua_next(L, idxB) != 0)
-    {
-        lua_pushvalue(L, -2);
-        lua_rawget(L, idxA);
-        const bool missing = lua_isnil(L, -1);
-        lua_pop(L, 2);
-        if (missing)
-        {
-            lua_pop(L, 1);
-            return false;
-        }
-    }
-    return true;
-}
-
-static int deepequal(lua_State* L)
-{
-    luaL_checkany(L, 1);
-    luaL_checkany(L, 2);
-    lua_newtable(L);
-    const int seenIdx = lua_gettop(L);
-    const bool eq = DeepEqualImpl(L, 1, 2, seenIdx);
-    lua_pop(L, 1);
-    lua_pushboolean(L, eq);
-    return 1;
-}
-
-static int tablekeys(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TTABLE);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    int idx = 1;
-    lua_pushnil(L);
-    while (lua_next(L, 1) != 0)
-    {
-        lua_pop(L, 1);
-        lua_pushvalue(L, -1);
-        lua_rawseti(L, outIdx, idx++);
-    }
-    return 1;
-}
-
-static int tablevalues(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TTABLE);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    int idx = 1;
-    lua_pushnil(L);
-    while (lua_next(L, 1) != 0)
-    {
-        lua_rawseti(L, outIdx, idx++);
-    }
-    return 1;
-}
-
-static int tablecount(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TTABLE);
-    int count = 0;
-    lua_pushnil(L);
-    while (lua_next(L, 1) != 0)
-    {
-        ++count;
-        lua_pop(L, 1);
-    }
-    lua_pushinteger(L, count);
-    return 1;
-}
-
-static void TableMergeImpl(lua_State* L, int dstIdx, int srcIdx, bool overwrite)
-{
-    dstIdx = lua_absindex(L, dstIdx);
-    srcIdx = lua_absindex(L, srcIdx);
-    lua_pushnil(L);
-    while (lua_next(L, srcIdx) != 0)
-    {
-        lua_pushvalue(L, -2);
-        lua_rawget(L, dstIdx);
-        if (lua_istable(L, -1) && lua_istable(L, -2))
-        {
-            TableMergeImpl(L, -1, -2, overwrite);
-            lua_pop(L, 2);
-        }
-        else if (overwrite || lua_isnil(L, -1))
-        {
-            lua_pop(L, 1);
-            lua_pushvalue(L, -2);
-            lua_pushvalue(L, -2);
-            lua_rawset(L, dstIdx);
-            lua_pop(L, 1);
-        }
-        else
-        {
-            lua_pop(L, 2);
-        }
-    }
-}
-
-static int tablemerge(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TTABLE);
-    luaL_checktype(L, 2, LUA_TTABLE);
-    const bool overwrite = lua_gettop(L) < 3 || lua_toboolean(L, 3) != 0;
-    TableMergeImpl(L, 1, 2, overwrite);
-    lua_pushvalue(L, 1);
-    return 1;
-}
-
 void register_lib(lua_State* L)
 {
     Environment->make_global(L, ("getgenv"), getgenv, Miscellaneous::funcnameinc++);
@@ -3876,33 +3001,10 @@ void register_lib(lua_State* L)
     lua_setfield(L, -2, ("new"));
     lua_setglobal(L, ("DecompilerFormatter"));
     Environment->make_global(L, ("identifyexecutor"), identifyexecutor, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("getfingerprint"), getfingerprint, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("getattributes"), getattributes, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("getrenderpropvalue"), getrenderpropvalue, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("getwindowtitle"), getwindowtitle, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("setwindowtitle"), setwindowtitle, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("setwindowicon"), setwindowicon, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("getmousestate"), getmousestate, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("setmousestate"), setmousestate, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("iskeydown"), iskeydown, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("iskeytoggled"), iskeytoggled, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("getcurrentline"), getcurrentline, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("getuserdatatag"), getuserdatatag, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("getresumethread"), getresumethread, Miscellaneous::funcnameinc++);
     Environment->make_global(L, ("getexecutorname"), getexecutorname, Miscellaneous::funcnameinc++);
     Environment->make_global(L, ("getexecutorversion"), getexecutorversion, Miscellaneous::funcnameinc++);
     Environment->make_global(L, ("getbuildinfo"), getbuildinfo, Miscellaneous::funcnameinc++);
     Environment->make_global(L, ("get_process_identifier"), get_process_identifier, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("calltrace"), calltrace, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("calltracemark"), calltracemark, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("set_capture_excluded"), set_capture_excluded, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("setcaptureexcluded"), set_capture_excluded, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("is_capture_excluded"), is_capture_excluded, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("iscaptureexcluded"), is_capture_excluded, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("createmodule"), createmodule, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("create_toast"), create_toast, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("toast_notification"), create_toast, Miscellaneous::funcnameinc++);
-
     Environment->make_aliases(L, setthreadidentity, Miscellaneous::funcnameinc,
                               {("setthreadidentity"), ("set_thread_identity"), ("setidentity"), ("setthreadcontext")});
     Environment->make_aliases(L, getthreadidentity, Miscellaneous::funcnameinc,
@@ -3911,7 +3013,7 @@ void register_lib(lua_State* L)
     Environment->make_global(L, ("getfpscap"), getfpscap, Miscellaneous::funcnameinc++);
     Environment->make_global(L, ("getperf"), Execution::LuaGetPerf, Miscellaneous::funcnameinc++);
     Environment->make_global(L, ("getperf_history"), Execution::LuaGetPerfHistory, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("__orion_api_meta"), api_meta, Miscellaneous::funcnameinc++);
+    Environment->make_global(L, ("__haze_api_meta"), api_meta, Miscellaneous::funcnameinc++);
     Environment->make_global(L, ("setfflag"), setfflag, Miscellaneous::funcnameinc++);
     Environment->make_global(L, ("getfflag"), getfflag, Miscellaneous::funcnameinc++);
     Environment->make_aliases(L, getfflagtype, Miscellaneous::funcnameinc, {("getfflagtype"), ("getfastflagtype")});
@@ -3990,36 +3092,6 @@ void register_lib(lua_State* L)
 
     Environment->make_global(L, ("getobjectreferences"), getobjectreferences, Miscellaneous::funcnameinc++);
     Environment->make_global(L, ("getfunctionreferences"), getfunctionreferences, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("getosinfo"), getosinfo, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("getuptime"), getuptime, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("getmemoryusage"), getmemoryusage, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("getscreenresolution"), getscreenresolution, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("getmonotonictime"), getmonotonictime, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("formatbytes"), formatbytes, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("formatduration"), formatduration, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("deepclone"), deepclone, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("deepfreeze"), deepfreeze, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("gettimezone"), gettimezone, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("getcpucount"), getcpucount, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("getmonitorcount"), getmonitorcount, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("getprocessuptime"), getprocessuptime, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("deepequal"), deepequal, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("tablekeys"), tablekeys, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("tablevalues"), tablevalues, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("tablecount"), tablecount, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("tablemerge"), tablemerge, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("tableinvert"), tableinvert, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("tableisarray"), tableisarray, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("tablecontains"), tablecontains, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("tablefind"), tablefind, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("tableflatten"), tableflatten, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("tableunique"), tableunique, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("tablechunk"), tablechunk, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("strtrim"), strtrim, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("strsplit"), strsplit, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("strstartswith"), strstartswith, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("strendswith"), strendswith, Miscellaneous::funcnameinc++);
-    Environment->make_global(L, ("strreplace"), strreplace, Miscellaneous::funcnameinc++);
     RegisterMessageBoxGlobal(L);
 }
 

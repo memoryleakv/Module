@@ -82,5 +82,5 @@ int getrendersteppedlist(lua_State* L);
 int Defersignal(lua_State* L);
 
 void register_lib(lua_State* L);
-void ResetLibraryState();
+void ResetLibraryState(bool releaseLuaRefs = false);
 } // namespace Signals

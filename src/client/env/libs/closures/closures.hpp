@@ -124,7 +124,9 @@ extern std::unordered_set<Closure*> ProtectedClosures;
 std::string MakeHookGuid();
 bool LayerHasHandle(lua_State* L, const HookLayer& layer, int handleIndex);
 
-void ResetLibraryState();
+void ResetLibraryState(bool releaseLuaRefs = false);
+bool HasActorHookedGlobal(global_State* g);
+void ClearSecureCallStates();
 void HideClosure(lua_State* L, Closure* cl);
 void HideClosure(lua_State* L, Closure* hidden, Closure*);
 void UnhideClosure(lua_State* L, Closure* cl);
@@ -149,7 +151,9 @@ void ensure_debug_info_hook(lua_State* L);
 // Inner Lua chunk of a loadstring wrapper closure (upvalue 3), or nullptr
 // when fn is not a loadstring wrapper.
 Closure* loadstring_inner_closure(Closure* fn);
+LuaTable* ResolveOriginalEnv(Closure* fn);
 void ensure_debug_traceback_hook(lua_State* L);
+void ensure_error_hook(lua_State* L);
 void ensure_fenv_globals(lua_State* L);
 void EnsureInvokeSecurityHook(lua_State* L);
 void HardenErrorFrameLibs(lua_State* L);
@@ -165,7 +169,6 @@ int newlclosure(lua_State* L);
 int isnewcclosure(lua_State* L);
 int getwrappedoriginal(lua_State* L);
 int isfunctionhooked(lua_State* L);
-int isfunctionprotected(lua_State* L);
 int clonefunction(lua_State* L);
 int iscclosure(lua_State* L);
 int islclosure(lua_State* L);
@@ -178,6 +181,7 @@ int issignalhooked(lua_State* L);
 int setstackhidden(lua_State* L);
 int ishiddenstack(lua_State* L);
 int setname(lua_State* L);
+int secure_call(lua_State* L);
 
 int hookproto(lua_State* L);
 int restoreproto(lua_State* L);

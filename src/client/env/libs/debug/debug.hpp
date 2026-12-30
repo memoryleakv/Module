@@ -38,12 +38,7 @@ int debug_setstack(lua_State* L);
 int debug_getinfo(lua_State* L);
 int debug_getregistry(lua_State* L);
 int debug_setinfo(lua_State* L);
-int debug_setspoofsource(lua_State* L);
-int debug_getspoofsource(lua_State* L);
 int debug_validlevel(lua_State* L);
-
-// Source spoofing store (see debug.cpp); true when `p` has a live spoof.
-bool spoofed_source_for(const Proto* p, std::string& out);
 
 // ProtoProxy support
 bool debug_is_proto_proxy(lua_State* L, int idx);

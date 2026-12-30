@@ -32,5 +32,5 @@ void CollectActorStates(std::vector<std::pair<uintptr_t, lua_State*>>& out);
 bool PushActorExecEnv(lua_State* actorState, lua_State* targetThread);
 
 void register_lib(lua_State* L);
-void ResetLibraryState();
+void ResetLibraryState(bool releaseLuaRefs = false);
 } // namespace Actor

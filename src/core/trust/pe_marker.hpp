@@ -2,7 +2,7 @@
 
 namespace PeMarker
 {
-// Keeps the .orion PE section referenced so the linker retains the embedded
+// Keeps the .haze PE section referenced so the linker retains the embedded
 // build marker string in the final Module.dll.
 void Touch();
 

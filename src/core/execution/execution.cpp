@@ -1,5 +1,7 @@
 #include "core/execution/execution.hpp"
 
+#include "client/env/libs/closures/closures.hpp"
+#include "core/auth/license_guard.hpp"
 #include "core/diagnostics/log.hpp"
 #include "core/embed/embedded_scripts.hpp"
 #include "core/globals.hpp"
@@ -56,27 +58,16 @@ struct BytecodeCacheEntry
 
 std::mutex g_BytecodeCacheMutex;
 std::unordered_map<BytecodeCacheKey, BytecodeCacheEntry, BytecodeCacheKeyHasher> g_BytecodeCache;
-std::deque<BytecodeCacheKey> g_BytecodeCacheOrder;
 size_t g_BytecodeCacheTotalBytes = 0;
 constexpr size_t kMaxCachedSourceBytes = 512 * 1024;
 constexpr size_t kMaxCachedBytecodeBytes = 2 * 1024 * 1024;
-constexpr size_t kMaxCacheEntries = 96;
-constexpr size_t kMaxCacheTotalBytes = 16 * 1024 * 1024;
+constexpr size_t kMaxCacheEntries = 48;
+constexpr size_t kMaxCacheTotalBytes = 8 * 1024 * 1024;
 
-void EvictBytecodeCacheLocked(size_t incomingBytes)
+void ClearBytecodeCacheLocked()
 {
-    while (!g_BytecodeCacheOrder.empty() && (g_BytecodeCache.size() >= kMaxCacheEntries ||
-                                             g_BytecodeCacheTotalBytes + incomingBytes > kMaxCacheTotalBytes))
-    {
-        const BytecodeCacheKey oldest = g_BytecodeCacheOrder.front();
-        g_BytecodeCacheOrder.pop_front();
-        auto it = g_BytecodeCache.find(oldest);
-        if (it != g_BytecodeCache.end())
-        {
-            g_BytecodeCacheTotalBytes -= it->second.source.size() + it->second.bytecode.size();
-            g_BytecodeCache.erase(it);
-        }
-    }
+    g_BytecodeCache.clear();
+    g_BytecodeCacheTotalBytes = 0;
 }
 
 double SteadyNowMs()
@@ -226,8 +217,9 @@ void DiscardPendingCompile(uint64_t id)
     }
 }
 
-void RecordPerfBeginDirect(lua_State* L, uint64_t id)
+int PerfBegin(lua_State* L)
 {
+    const uint64_t id = static_cast<uint64_t>(luaL_checknumber(L, 1));
     std::lock_guard<std::mutex> lock(g_perfMutex);
     if (!g_threadPerf.empty())
         ExpireStaleThreadPerfLocked(L);
@@ -246,12 +238,6 @@ void RecordPerfBeginDirect(lua_State* L, uint64_t id)
     g_lastPerf = record;
     g_hasLastPerf = true;
     ++g_totalRuns;
-}
-
-int PerfBegin(lua_State* L)
-{
-    const uint64_t id = static_cast<uint64_t>(luaL_checknumber(L, 1));
-    RecordPerfBeginDirect(L, id);
     return 0;
 }
 
@@ -306,10 +292,10 @@ class BytecodeEncoder : public Luau::BytecodeEncoder
 {
     inline void encode(uint32_t* data, size_t count) override
     {
-        const auto* LookupTable = reinterpret_cast<const BYTE*>(Offsets::OpcodeLookupTable);
-        for (size_t i = 0; i < count;)
+        for (auto i = 0; i < count;)
         {
             uint8_t Opcode = LUAU_INSN_OP(data[i]);
+            const auto LookupTable = reinterpret_cast<BYTE*>(Offsets::OpcodeLookupTable);
             uint8_t FinalOpcode = static_cast<uint8_t>(Opcode * ClientOffsets::Bytecode::OpcodeWireMultiplier);
             FinalOpcode = LookupTable[FinalOpcode];
 
@@ -360,7 +346,7 @@ std::string Execution::CompileScriptTracked(std::string Source, int optimization
                                           "shared", "workspace", "_G",   "_ENV",   nullptr};
 
     Luau::CompileOptions Options;
-    Options.debugLevel = (Source.size() >= 16384) ? 1 : 2;
+    Options.debugLevel = (Source.size() >= 65536) ? 1 : 2;
     Options.optimizationLevel = optimizationLevel;
     Options.mutableGlobals = CommonGlobals;
     Options.vectorLib = "Vector3";
@@ -375,19 +361,18 @@ std::string Execution::CompileScriptTracked(std::string Source, int optimization
         const BytecodeCacheKey key{HashSourceFnv1a(Source), Source.size()};
         const size_t entryBytes = Source.size() + Bytecode.size();
         std::lock_guard<std::mutex> lock(g_BytecodeCacheMutex);
+        if (g_BytecodeCache.size() >= kMaxCacheEntries || g_BytecodeCacheTotalBytes + entryBytes > kMaxCacheTotalBytes)
+            ClearBytecodeCacheLocked();
         auto existing = g_BytecodeCache.find(key);
         if (existing != g_BytecodeCache.end())
         {
             g_BytecodeCacheTotalBytes -= existing->second.source.size() + existing->second.bytecode.size();
-            EvictBytecodeCacheLocked(entryBytes);
-            existing->second.source = std::move(Source);
+            existing->second.source = Source;
             existing->second.bytecode = Bytecode;
         }
         else
         {
-            EvictBytecodeCacheLocked(entryBytes);
-            g_BytecodeCache.emplace(key, BytecodeCacheEntry{std::move(Source), Bytecode});
-            g_BytecodeCacheOrder.push_back(key);
+            g_BytecodeCache.emplace(key, BytecodeCacheEntry{Source, Bytecode});
         }
         g_BytecodeCacheTotalBytes += entryBytes;
     }
@@ -459,11 +444,11 @@ Execution::Result ExecuteBytecodeImpl(lua_State* L, const std::string& Bytecode,
         Result.error = "Lua state unavailable";
         return Result;
     }
-    if (!BuildIdentity::Anchors::Execution() || !BuildIdentity::IsTrusted())
+    if (!BuildIdentity::Anchors::Execution() || !BuildIdentity::IsTrusted() || !LicenseGuard::ExecutionAnchor())
     {
         Result.code = Execution::ResultCode::InvalidState;
-        Result.error = "executor integrity check failed";
-        LOG_ERROR("Execution", "Watermark execution anchor failed; refusing to run bytecode");
+        Result.error = LicenseGuard::IsAuthorized() ? "executor integrity check failed" : "license authorization inactive";
+        LOG_ERROR("Execution", "Execution anchor failed; refusing to run bytecode");
         return Result;
     }
     if (Bytecode.empty())
@@ -475,12 +460,14 @@ Execution::Result ExecuteBytecodeImpl(lua_State* L, const std::string& Bytecode,
         return Result;
     }
 
-    if (static_cast<unsigned char>(Bytecode[0]) == 0)
+    // Luau::compile prefixes compile errors with a NUL byte. Untracked
+    // execution preserves the historical luau_load path; tracked execution
+    // reports the compiler diagnostic directly as a compile failure.
+    if (Detailed && static_cast<unsigned char>(Bytecode[0]) == 0)
     {
         Result.code = Execution::ResultCode::CompileFailed;
         Result.error = Bytecode.size() > 1 ? Bytecode.substr(1) : "compilation failed";
-        if (Detailed)
-            LOGF("Execution", "Compilation failed: %s", Result.error.c_str());
+        LOGF("Execution", "Compilation failed: %s", Result.error.c_str());
         return Result;
     }
 
@@ -502,7 +489,7 @@ Execution::Result ExecuteBytecodeImpl(lua_State* L, const std::string& Bytecode,
     task_scheduler::SetThreadCapabilities(ExecutionThread, 8, MaxCapabilities);
 
     const double loadStartMs = SteadyNowMs();
-    int LoadStatus = luau_load(ExecutionThread, "@Script", Bytecode.data(), Bytecode.size(), NULL);
+    int LoadStatus = luau_load(ExecutionThread, "@Script", Bytecode.c_str(), Bytecode.length(), NULL);
     if (LoadStatus != LUA_OK)
     {
         const char* Error = lua_tostring(ExecutionThread, -1);
@@ -523,9 +510,15 @@ Execution::Result ExecuteBytecodeImpl(lua_State* L, const std::string& Bytecode,
     if (perfInfo.bytecodeBytes == 0)
         perfInfo.bytecodeBytes = Bytecode.size();
     perfInfo.loadMs = loadMs;
-    uint64_t perfId = RegisterPendingCompile(perfInfo);
-    perfGuard.id = perfId;
-    RecordPerfBeginDirect(ExecutionThread, perfId);
+    const int closureIndex = lua_gettop(ExecutionThread);
+    uint64_t perfId = 0;
+    if (WrapWithPerf(ExecutionThread, closureIndex, perfInfo, perfId))
+    {
+        perfGuard.id = perfId;
+        struct Closure* Wrapped = clvalue(luaA_toobject(ExecutionThread, -1));
+        if (Wrapped)
+            task_scheduler::SetProtoCapabilities(Wrapped->l.p, &MaxCapabilities);
+    }
 
     lua_getglobal(ExecutionThread, "task");
     lua_getfield(ExecutionThread, -1, "defer");
@@ -577,6 +570,7 @@ Execution::Result ExecuteBytecodeImpl(lua_State* L, const std::string& Bytecode,
 
     if (Detailed && Result.code == Execution::ResultCode::Success)
         LOG_INFO("Execution", "Executed %zu bytecode bytes", Bytecode.size());
+
     lua_settop(L, OriginalTop);
     return Result;
 }

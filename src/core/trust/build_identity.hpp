@@ -17,14 +17,14 @@ inline bool Group(int index)
         return false;
     const uint32_t i = static_cast<uint32_t>(index);
     uint32_t value = 0xA5A5F00Du ^ (i * 0x9E3779B9u);
-    value = (value ^ OrionWatermark::Parts[index % 8]) * 16777619u + i * 0x45D9F3Bu;
-    value = (value ^ OrionWatermark::Parts[(index + 3) % 8]) * 16777619u + (i ^ 0x5A5Au);
-    return value == OrionWatermark::GroupChecksum[index];
+    value = (value ^ HazeWatermark::Parts[index % 8]) * 16777619u + i * 0x45D9F3Bu;
+    value = (value ^ HazeWatermark::Parts[(index + 3) % 8]) * 16777619u + (i ^ 0x5A5Au);
+    return value == HazeWatermark::GroupChecksum[index];
 }
 
 inline bool Entry()
 {
-    return Group(0) && OrionWatermark::BrandTag == 0x4F52494Fu && OrionWatermark::BuildId[0] != '\0';
+    return Group(0) && HazeWatermark::BrandTag == 0x48415A45u && HazeWatermark::BuildId[0] != '\0';
 }
 
 inline bool Protocol()
@@ -34,7 +34,7 @@ inline bool Protocol()
 
 inline bool Lua()
 {
-    return Group(2) && OrionWatermark::BrandId[0] != '\0';
+    return Group(2) && HazeWatermark::BrandId[0] != '\0';
 }
 
 inline bool Updater()

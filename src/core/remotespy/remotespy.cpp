@@ -745,8 +745,8 @@ void RegisterLua(lua_State* L)
         lua_pushboolean(LS, blocked ? 1 : 0);
         return 1;
     };
-    lua_pushcclosure(L, incoming, "__orion_remote_spy_incoming", 0);
-    lua_setglobal(L, "__orion_remote_spy_incoming");
+    lua_pushcclosure(L, incoming, "__haze_remote_spy_incoming", 0);
+    lua_setglobal(L, "__haze_remote_spy_incoming");
     auto snapshot = [](lua_State* LS) -> int
     {
         std::vector<RemoteInfo> remotes;
@@ -803,42 +803,23 @@ void RegisterLua(lua_State* L)
         lua_setfield(LS, -2, "Calls");
         return 1;
     };
-    lua_pushcclosure(L, snapshot, "__orion_remote_spy_snapshot", 0);
-    lua_setglobal(L, "__orion_remote_spy_snapshot");
-}
-
-static bool EqualsAsciiIgnoreCase(std::string_view a, std::string_view b)
-{
-    if (a.size() != b.size())
-        return false;
-    for (size_t i = 0; i < a.size(); ++i)
-    {
-        unsigned char ca = static_cast<unsigned char>(a[i]);
-        unsigned char cb = static_cast<unsigned char>(b[i]);
-        if (ca >= 'A' && ca <= 'Z')
-            ca = static_cast<unsigned char>(ca + ('a' - 'A'));
-        if (cb >= 'A' && cb <= 'Z')
-            cb = static_cast<unsigned char>(cb + ('a' - 'A'));
-        if (ca != cb)
-            return false;
-    }
-    return true;
+    lua_pushcclosure(L, snapshot, "__haze_remote_spy_snapshot", 0);
+    lua_setglobal(L, "__haze_remote_spy_snapshot");
 }
 
 bool HandleOutgoingCall(lua_State* L, int targetIdx, std::string_view method, int argStart, int argEnd)
 {
     if (!L || !lua_isuserdata(L, targetIdx) || !GetState().enabled)
         return false;
-    if (!EqualsAsciiIgnoreCase(method, "fireserver") && !EqualsAsciiIgnoreCase(method, "invokeserver") &&
-        !EqualsAsciiIgnoreCase(method, "fire") && !EqualsAsciiIgnoreCase(method, "invoke"))
+    const std::string lower = Lower(method);
+    if (lower != "fireserver" && lower != "invokeserver" && lower != "fire" && lower != "invoke")
         return false;
     std::string class_name;
     if (!Reflection::get_object_class_name(L, targetIdx, class_name))
         return false;
-    if (!EqualsAsciiIgnoreCase(class_name, "remoteevent") &&
-        !EqualsAsciiIgnoreCase(class_name, "unreliableremoteevent") &&
-        !EqualsAsciiIgnoreCase(class_name, "remotefunction") && !EqualsAsciiIgnoreCase(class_name, "bindableevent") &&
-        !EqualsAsciiIgnoreCase(class_name, "bindablefunction"))
+    const std::string lowerClass = Lower(class_name);
+    if (lowerClass != "remoteevent" && lowerClass != "unreliableremoteevent" && lowerClass != "remotefunction" &&
+        lowerClass != "bindableevent" && lowerClass != "bindablefunction")
         return false;
     uintptr_t address = 0;
     if (lua_isuserdata(L, targetIdx))
@@ -1098,11 +1079,11 @@ std::string BuildHtml()
     std::vector<CallInfo> calls;
     Snapshot(remotes, calls);
     std::string out =
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Orion Remote Spy</title>"
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Haze Remote Spy</title>"
         "<style>body{background:#0b0b0d;color:#e6e6e6;font:13px Consolas,monospace;padding:16px}"
         "table{border-collapse:collapse;width:100%}td,th{border:1px solid #333;padding:4px 8px;text-align:left}"
         "th{background:#17171b}tr:nth-child(even){background:#111115}</style></head><body>"
-        "<h2>Orion Remote Spy</h2><table><tr><th>Dir</th><th>Remote</th><th>Class</th><th>Method</th>"
+        "<h2>Haze Remote Spy</h2><table><tr><th>Dir</th><th>Remote</th><th>Class</th><th>Method</th>"
         "<th>Arguments</th><th>Origin</th><th>Blocked</th></tr>";
     for (const auto& c : calls)
     {

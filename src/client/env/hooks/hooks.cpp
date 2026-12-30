@@ -614,37 +614,22 @@ bool IsBlockedFunction(std::string_view name)
     return g_disabled_funcs.find(key) == g_disabled_funcs.end();
 }
 
-static bool IsBlockedFunctionForLower(lua_State* L, int targetIdx, std::string_view name, std::string_view lowerKey)
+static bool IsBlockedFunctionFor(lua_State* L, int targetIdx, std::string_view name)
 {
-    if (blocked_funcs.find(lowerKey) == blocked_funcs.end())
+    char lowerBuffer[128];
+    std::string overflow;
+    const std::string_view key = AsciiLowerInto(name, lowerBuffer, sizeof(lowerBuffer), overflow);
+    if (blocked_funcs.find(key) == blocked_funcs.end())
         return false;
     {
         std::shared_lock<std::shared_mutex> lock(g_blockListMutex);
-        if (g_disabled_funcs.find(lowerKey) != g_disabled_funcs.end())
+        if (g_disabled_funcs.find(key) != g_disabled_funcs.end())
             return false;
     }
     std::string className;
     if (!Reflection::get_object_class_name(L, targetIdx, className))
         return false;
     return SmartBlock::IsMatch(name, className);
-}
-
-static bool IsBlockedFunctionFor(lua_State* L, int targetIdx, std::string_view name)
-{
-    char lowerBuffer[128];
-    std::string overflow;
-    const std::string_view key = AsciiLowerInto(name, lowerBuffer, sizeof(lowerBuffer), overflow);
-    return IsBlockedFunctionForLower(L, targetIdx, name, key);
-}
-
-static bool IsBlockedServiceLower(std::string_view lowerKey)
-{
-    if (blocked_services.empty())
-        return false;
-    if (blocked_services.find(lowerKey) == blocked_services.end())
-        return false;
-    std::shared_lock<std::shared_mutex> lock(g_blockListMutex);
-    return g_disabled_services.find(lowerKey) == g_disabled_services.end();
 }
 
 bool IsBlockedService(std::string_view name)
@@ -654,20 +639,10 @@ bool IsBlockedService(std::string_view name)
     char lowerBuffer[128];
     std::string overflow;
     const std::string_view key = AsciiLowerInto(name, lowerBuffer, sizeof(lowerBuffer), overflow);
-    return IsBlockedServiceLower(key);
-}
-
-void EnforceBlockList(lua_State* L, int targetIdx, std::string_view key)
-{
-    if (key.empty() || !L)
-        return;
-    char lowerBuffer[128];
-    std::string overflow;
-    const std::string_view lowerKey = AsciiLowerInto(key, lowerBuffer, sizeof(lowerBuffer), overflow);
-    if (IsBlockedFunctionForLower(L, targetIdx, key, lowerKey))
-        luaL_error(L, "attempt to access blocked function '%.*s'", static_cast<int>(key.size()), key.data());
-    if (IsBlockedServiceLower(lowerKey))
-        luaL_error(L, "attempt to access blocked service '%.*s'", static_cast<int>(key.size()), key.data());
+    if (blocked_services.find(key) == blocked_services.end())
+        return false;
+    std::shared_lock<std::shared_mutex> lock(g_blockListMutex);
+    return g_disabled_services.find(key) == g_disabled_services.end();
 }
 } // namespace
 
@@ -817,8 +792,8 @@ static bool is_executor_state(lua_State* L)
 
     // Executor actor threads carry an Actor but no game Script owner. Game
     // scripts can transiently carry max caps after an identity test, so keep
-    // the Script ownership rule for non-Actor threads.
-    if (executorCaps && (data->Script.expired() || !data->Actor.expired()))
+    // the Script ownership rule for both main and Actor threads.
+    if (executorCaps && data->Script.expired())
         return true;
 
     // Normal game scripts return before the actor-map lock and closure-stack
@@ -827,11 +802,14 @@ static bool is_executor_state(lua_State* L)
     if (!data->Script.expired())
         return false;
 
-    uintptr_t actorPtr = 0;
-    if (Actor::GetActorPtrByState(L, actorPtr))
-        return true;
+    if (!Shared::RobloxState || L->global != Shared::RobloxState->global)
+    {
+        uintptr_t actorPtr = 0;
+        if (Actor::GetActorPtrByState(L, actorPtr))
+            return true;
+    }
 
-    if (Oth::g_inTrampoline.load(std::memory_order_acquire) > 0 && data->Capabilities != Shared::MaxCapabilities)
+    if (Oth::g_inTrampoline.load(std::memory_order_acquire) && data->Capabilities != Shared::MaxCapabilities)
         return false;
 
     if (data->Capabilities == Shared::MaxCapabilities)
@@ -839,6 +817,11 @@ static bool is_executor_state(lua_State* L)
 
     if (Shared::ExploitThread && L == Shared::ExploitThread)
         return true;
+
+    if (Shared::RobloxState && L->global == Shared::RobloxState->global &&
+        !Shared::HasLoweredIdentityThread.load(std::memory_order_acquire) &&
+        !Oth::g_inTrampoline.load(std::memory_order_acquire))
+        return false;
     // Executor-owned closures keep their MaxCapabilities proto marker even
     // after the script lowers its identity, and threads spawned from them run
     // against an executor global instead of RobloxState->global. Walk the
@@ -951,15 +934,22 @@ static bool push_executor_method(lua_State* L, std::string_view key)
 
 static inline void sync_executor_tls_capabilities(lua_State* L)
 {
-    if (!L || !L->userdata)
+    if (!L || !L->userdata || !Offsets::RobloxThread::IdentityPtr)
         return;
 
     auto* data = static_cast<RobloxExtraSpace*>(L->userdata);
     if (data->Capabilities != Shared::MaxCapabilities)
         return;
 
-    const uintptr_t identity_ptr =
-        Roblox::GetIdentityStruct(*reinterpret_cast<uintptr_t*>(Offsets::RobloxThread::IdentityPtr));
+    static uintptr_t cachedRaw = 0;
+    uintptr_t raw = *reinterpret_cast<uintptr_t*>(Offsets::RobloxThread::IdentityPtr);
+    if (!raw)
+        raw = cachedRaw;
+    if (!raw)
+        return;
+    cachedRaw = raw;
+
+    const uintptr_t identity_ptr = Roblox::GetIdentityStruct(raw);
     if (!identity_ptr)
         return;
 
@@ -993,15 +983,10 @@ static uintptr_t InstancePtrFromValue(lua_State* L, int idx)
 {
     if (!L || lua_type(L, idx) != LUA_TUSERDATA)
         return 0;
-    if (lua_objlen(L, idx) < sizeof(uintptr_t))
-        return 0;
     const void* ud = lua_touserdata(L, idx);
     if (!ud)
         return 0;
-    uintptr_t ptr = 0;
-    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(ud), ptr))
-        return 0;
-    return ptr;
+    return *static_cast<const uintptr_t*>(ud);
 }
 
 static bool IsHiddenGuiOrDescendantPtr(uintptr_t instance, uintptr_t hidden)
@@ -1041,37 +1026,6 @@ struct ScopedMaxCapabilities
     uintptr_t identityPtr = 0;
     uint64_t oldTlsId = 0;
     uint64_t oldTlsCaps = 0;
-    bool tlsWritten = false;
-
-    static bool SafeReadIdentityU64(uintptr_t addr, uint64_t& out)
-    {
-        if (addr < 0x10000)
-            return false;
-        __try
-        {
-            out = *reinterpret_cast<const uint64_t*>(addr);
-            return true;
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-            return false;
-        }
-    }
-
-    static bool SafeWriteIdentityU64(uintptr_t addr, uint64_t value)
-    {
-        if (addr < 0x10000)
-            return false;
-        __try
-        {
-            *reinterpret_cast<uint64_t*>(addr) = value;
-            return true;
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-            return false;
-        }
-    }
 
     explicit ScopedMaxCapabilities(lua_State* state) : L(state)
     {
@@ -1086,10 +1040,9 @@ struct ScopedMaxCapabilities
         if (Offsets::RobloxThread::IdentityPtr)
         {
             // Same caching as setthreadidentity: the TLS slot can be null on
-            // some threads, so reuse the last valid block from this thread.
-            static thread_local uintptr_t cachedRaw = 0;
-            uintptr_t raw = 0;
-            SafeReadIdentityU64(Offsets::RobloxThread::IdentityPtr, raw);
+            // some threads, so reuse the last valid block.
+            static uintptr_t cachedRaw = 0;
+            uintptr_t raw = *reinterpret_cast<uintptr_t*>(Offsets::RobloxThread::IdentityPtr);
             if (!raw)
                 raw = cachedRaw;
             if (raw)
@@ -1099,16 +1052,10 @@ struct ScopedMaxCapabilities
                 identityPtr = Roblox::GetIdentityStruct(raw);
                 if (identityPtr)
                 {
-                    if (SafeReadIdentityU64(identityPtr, oldTlsId) &&
-                        SafeReadIdentityU64(identityPtr + Offsets::Capabilities::Capabilities, oldTlsCaps))
-                    {
-                        tlsWritten = SafeWriteIdentityU64(identityPtr, 8);
-                        SafeWriteIdentityU64(identityPtr + Offsets::Capabilities::Capabilities, MaxCapabilities);
-                    }
-                    else
-                    {
-                        identityPtr = 0;
-                    }
+                    oldTlsId = *reinterpret_cast<uint64_t*>(identityPtr);
+                    oldTlsCaps = *reinterpret_cast<uint64_t*>(identityPtr + Offsets::Capabilities::Capabilities);
+                    *reinterpret_cast<uint64_t*>(identityPtr) = 8;
+                    *reinterpret_cast<uint64_t*>(identityPtr + Offsets::Capabilities::Capabilities) = MaxCapabilities;
                 }
             }
         }
@@ -1121,10 +1068,10 @@ struct ScopedMaxCapabilities
             data->Identity = oldIdentity;
             data->Capabilities = oldCaps;
         }
-        if (identityPtr && tlsWritten)
+        if (identityPtr)
         {
-            SafeWriteIdentityU64(identityPtr, oldTlsId);
-            SafeWriteIdentityU64(identityPtr + Offsets::Capabilities::Capabilities, oldTlsCaps);
+            *reinterpret_cast<uint64_t*>(identityPtr) = oldTlsId;
+            *reinterpret_cast<uint64_t*>(identityPtr + Offsets::Capabilities::Capabilities) = oldTlsCaps;
         }
     }
 };
@@ -1295,9 +1242,7 @@ static void EnsurePreloadAsyncHooked(Closure* cl)
 
 static int GuardedServiceLookup(lua_State* L)
 {
-    // Security: no executor-state gate; a hooked game callback can reach the
-    // same lookup from the game thread.
-    if (lua_isstring(L, 2))
+    if (is_executor_state(L) && lua_isstring(L, 2))
     {
         size_t len = 0;
         const char* str = lua_tolstring(L, 2, &len);
@@ -1318,8 +1263,7 @@ static int GuardedServiceLookup(lua_State* L)
 
 int index_hook(lua_State* L)
 {
-    if (!Shared::IsInitializedOnGame || !Shared::RobloxState)
-        return original_index(L);
+    sync_executor_tls_capabilities(L);
 
     if (!is_executor_state(L))
     {
@@ -1329,7 +1273,7 @@ int index_hook(lua_State* L)
             // Fast path for normal game scripts: only filter the hidden GUI
             // root itself here. Walking the parent chain (and touching every
             // returned userdata) on every index call made the whole game drop
-            // to a few FPS once gethui() had created OrionHiddenGui. Children
+            // to a few FPS once gethui() had created HazeHiddenGui. Children
             // are still filtered by namecall/GetChildren/GetDescendants and
             // PreloadAsync hooks, so game scripts never get a reference to the
             // hidden GUI or its descendants.
@@ -1340,7 +1284,7 @@ int index_hook(lua_State* L)
                 lua_pushnil(L);
                 return 1;
             }
-            if (lua_isfunction(L, -1) && lua_isstring(L, 2))
+            if (lua_isstring(L, 2) && lua_isfunction(L, -1))
             {
                 const char* keyStr = lua_tostring(L, 2);
                 if (keyStr && std::strcmp(keyStr, ("PreloadAsync")) == 0)
@@ -1363,7 +1307,16 @@ int index_hook(lua_State* L)
     if (key.empty())
         return original_index(L);
 
-    EnforceBlockList(L, 1, key);
+    if (IsBlockedFunctionFor(L, 1, key))
+    {
+        luaL_error(L, "attempt to access blocked function '%.*s'", static_cast<int>(key.size()), key.data());
+        return 0;
+    }
+    if (IsBlockedService(key))
+    {
+        luaL_error(L, "attempt to access blocked service '%.*s'", static_cast<int>(key.size()), key.data());
+        return 0;
+    }
 
     if (push_executor_method(L, key))
         return 1;
@@ -1407,9 +1360,6 @@ int index_hook(lua_State* L)
 
 int newindex_hook(lua_State* L)
 {
-    if (!Shared::IsInitializedOnGame || !Shared::RobloxState)
-        return original_newindex(L);
-
     sync_executor_tls_capabilities(L);
 
     if (!is_executor_state(L) || !lua_isstring(L, 2))
@@ -1443,44 +1393,17 @@ static inline int RecordNamecallResult(lua_State* L, int nargs, int ret)
     if (ret < 0 || L->status == LUA_YIELD)
     {
         std::lock_guard<std::mutex> lk(g_namecallYieldMutex);
-        if (g_namecallYieldNargs.size() > 16384)
-        {
-            auto it = g_namecallYieldNargs.begin();
-            for (int i = 0; i < 1024 && it != g_namecallYieldNargs.end(); ++i)
-                it = g_namecallYieldNargs.erase(it);
-        }
         g_namecallYieldNargs[MakeNamecallYieldKey(L)] = nargs;
     }
     return ret;
 }
 
-// Remote spy records outgoing calls from inside the namecall hook. Keep the
-// recording behind an SEH boundary so a bad argument table or a torn state can
-// never take the client down; a fault simply skips the spy record.
-static bool SafeHandleOutgoingCall(lua_State* L, int targetIdx, std::string_view key, int argStart, int argEnd)
-{
-    volatile bool handled = false;
-    __try
-    {
-        handled = RemoteSpy::HandleOutgoingCall(L, targetIdx, key, argStart, argEnd);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        handled = false;
-    }
-    return handled != false;
-}
-
 int namecall_hook(lua_State* L)
 {
-    if (!Shared::IsInitializedOnGame || !Shared::RobloxState)
-        return original_namecall(L);
-
     Closures::RestoreNamecallAtom(L);
+    sync_executor_tls_capabilities(L);
     const int entryNargs = lua_gettop(L);
     const bool executorState = is_executor_state(L);
-    if (executorState)
-        sync_executor_tls_capabilities(L);
 
     std::string scratch;
     std::string_view key;
@@ -1495,9 +1418,6 @@ int namecall_hook(lua_State* L)
     if (key.empty())
         return RecordNamecallResult(L, entryNargs, original_namecall(L));
 
-    if (executorState)
-        EnforceBlockList(L, 1, key);
-
     // Track RenderStep bindings from every state, including game scripts.
     if (key == "BindToRenderStep")
     {
@@ -1509,10 +1429,9 @@ int namecall_hook(lua_State* L)
         Signals::ForgetRenderStepBindingByArg(L);
         return RecordNamecallResult(L, entryNargs, original_namecall(L));
     }
-    if (RemoteSpy::IsEnabled() &&
-        (key == "FireServer" || key == "InvokeServer" || key == "Fire" || key == "Invoke" || key == "fireServer" ||
+    if ((key == "FireServer" || key == "InvokeServer" || key == "Fire" || key == "Invoke" || key == "fireServer" ||
          key == "invokeServer" || key == "fire" || key == "invoke") &&
-        lua_isuserdata(L, 1) && SafeHandleOutgoingCall(L, 1, key, 2, entryNargs))
+        lua_isuserdata(L, 1) && RemoteSpy::HandleOutgoingCall(L, 1, key, 2, entryNargs))
         return 0;
 
     if (!executorState && !has_hooked_c_closure() && Shared::HiddenGuiPtr.load(std::memory_order_acquire) == 0)
@@ -1520,12 +1439,43 @@ int namecall_hook(lua_State* L)
 
     if (!executorState && Shared::HiddenGuiPtr.load(std::memory_order_acquire) != 0)
     {
-        if (key == "GetChildren" || key == "GetDescendants" || key == "children")
+        const uintptr_t hiddenGui = Shared::HiddenGuiPtr.load(std::memory_order_acquire);
+        if (key == "GetChildren" || key == "children")
         {
-            const uintptr_t hidden = Shared::HiddenGuiPtr.load(std::memory_order_acquire);
             const uintptr_t selfPtr = InstancePtrFromValue(L, 1);
-            if (!IsHiddenGuiOrDescendantPtr(hidden, selfPtr) && !IsHiddenGuiOrDescendantPtr(selfPtr, hidden))
+            uintptr_t hiddenParent = 0;
+            if (selfPtr && hiddenGui)
+                SafeReadPtr(hiddenGui + Offsets::Instance::Parent, hiddenParent);
+            if (!selfPtr || (selfPtr != hiddenParent && !IsHiddenGuiOrDescendantPtr(selfPtr, hiddenGui)))
                 return RecordNamecallResult(L, entryNargs, original_namecall(L));
+
+            const int res = original_namecall(L);
+            if (res == 1 && lua_istable(L, -1))
+            {
+                const int tblIdx = lua_gettop(L);
+                const int n = static_cast<int>(lua_objlen(L, tblIdx));
+                lua_createtable(L, n, 0);
+                const int outIdx = lua_gettop(L);
+                int outPos = 0;
+                for (int i = 1; i <= n; ++i)
+                {
+                    lua_rawgeti(L, tblIdx, i);
+                    if (!IsHiddenGuiOrDescendant(L, -1))
+                        lua_rawseti(L, outIdx, ++outPos);
+                    else
+                        lua_pop(L, 1);
+                }
+                lua_remove(L, tblIdx);
+            }
+            return RecordNamecallResult(L, entryNargs, res);
+        }
+        if (key == "GetDescendants")
+        {
+            const uintptr_t selfPtr = InstancePtrFromValue(L, 1);
+            if (!selfPtr || (!IsHiddenGuiOrDescendantPtr(hiddenGui, selfPtr) &&
+                             !IsHiddenGuiOrDescendantPtr(selfPtr, hiddenGui)))
+                return RecordNamecallResult(L, entryNargs, original_namecall(L));
+
             const int res = original_namecall(L);
             if (res == 1 && lua_istable(L, -1))
             {
@@ -1623,8 +1573,10 @@ int namecall_hook(lua_State* L)
             return RecordNamecallResult(L, entryNargs, Miscellaneous::GetObjects(L));
     }
 
-    if (!Shared::IsInitializedOnGame || !Shared::RobloxState || !has_hooked_c_closure() ||
-        L->global != Shared::RobloxState->global)
+    if (!has_hooked_c_closure())
+        return RecordNamecallResult(L, entryNargs, original_namecall(L));
+    if (!executorState && Shared::RobloxState && L->global != Shared::RobloxState->global &&
+        !Closures::HasActorHookedGlobal(L->global))
         return RecordNamecallResult(L, entryNargs, original_namecall(L));
     // Executor calls keep the full lookup so every hooked method resolves; game
     // threads skip the registry lookup + pcall unless a hook name can match.
@@ -1632,15 +1584,7 @@ int namecall_hook(lua_State* L)
         return RecordNamecallResult(L, entryNargs, original_namecall(L));
     TString* methodName = L->namecall;
     const int methodSlot = L->cachedslot;
-    lua_checkstack(L, 4);
-    lua_rawgetfield(L, LUA_REGISTRYINDEX, "__orion_native_idx");
-    if (!lua_isfunction(L, -1))
-    {
-        lua_pop(L, 1);
-        lua_pushcfunction(L, original_index, "native_index");
-        lua_pushvalue(L, -1);
-        lua_setfield(L, LUA_REGISTRYINDEX, "__orion_native_idx");
-    }
+    lua_pushcfunction(L, original_index, "native_index");
     lua_pushvalue(L, 1);
     lua_pushlstring(L, key.data(), key.size());
     const int lookupStatus = lua_pcall(L, 2, 1, 0);
@@ -1785,22 +1729,14 @@ void initialize_hooks(lua_State* L)
     int original_top = lua_gettop(L);
 
     lua_getglobal(L, "game");
-    if (lua_isnil(L, -1))
-    {
-        lua_settop(L, original_top);
-        return;
-    }
 
     luaL_getmetafield(L, -1, "__index");
     if (lua_type(L, -1) == LUA_TFUNCTION)
     {
         Closure* index_closure = clvalue(luaA_toobject(L, -1));
-        if (index_closure && index_closure->isC)
-        {
-            if (original_index == nullptr)
-                original_index = index_closure->c.f;
-            index_closure->c.f = index_hook;
-        }
+        if (original_index == nullptr)
+            original_index = index_closure->c.f;
+        index_closure->c.f = index_hook;
     }
     lua_pop(L, 1);
 
@@ -1808,68 +1744,23 @@ void initialize_hooks(lua_State* L)
     if (lua_type(L, -1) == LUA_TFUNCTION)
     {
         Closure* newindex_closure = clvalue(luaA_toobject(L, -1));
-        if (newindex_closure && newindex_closure->isC)
-        {
-            if (original_newindex == nullptr)
-                original_newindex = newindex_closure->c.f;
-            newindex_closure->c.f = newindex_hook;
-        }
+        if (original_newindex == nullptr)
+            original_newindex = newindex_closure->c.f;
+        newindex_closure->c.f = newindex_hook;
     }
     lua_pop(L, 1);
 
-    if (lua_getmetatable(L, -1))
+    luaL_getmetafield(L, -1, "__namecall");
+    if (lua_type(L, -1) == LUA_TFUNCTION)
     {
-        const int metatableIdx = lua_gettop(L);
-        lua_pushstring(L, ("__namecall"));
-        lua_rawget(L, metatableIdx);
-        if (lua_type(L, -1) == LUA_TFUNCTION)
-        {
-            Closure* namecall_closure = clvalue(luaA_toobject(L, -1));
-            if (namecall_closure && namecall_closure->isC && namecall_closure->c.f != namecall_hook)
-            {
-                if (original_namecall == nullptr)
-                    original_namecall = namecall_closure->c.f;
-                // Never mutate the shared native namecall closure in place.
-                // Game threads may already be suspended inside a yielding
-                // namecall (InvokeServer, GetUserThumbnailAsync, ...); those
-                // frames resume with the original null continuation. Giving
-                // the old closure a continuation without a recorded argument
-                // count corrupted their return values (e.g. pcall returning
-                // the service Instance instead of the content string). Install
-                // a fresh namecall closure and leave the original for
-                // in-flight yields.
-                const int oldNamecallIdx = lua_gettop(L);
-                const int upvalueCount = namecall_closure->nupvalues;
-                const char* origDebugName = namecall_closure->c.debugname
-                                                ? getstr(static_cast<TString*>(namecall_closure->c.debugname))
-                                                : nullptr;
-                lua_pushcclosurek(L, namecall_hook, origDebugName, upvalueCount, namecall_cont);
-                const int hookedNamecallIdx = lua_gettop(L);
-                Closure* hookedNamecallCl = clvalue(luaA_toobject(L, hookedNamecallIdx));
-                if (hookedNamecallCl && namecall_closure->env)
-                {
-                    hookedNamecallCl->env = namecall_closure->env;
-                    luaC_objbarrier(L, hookedNamecallCl, namecall_closure->env);
-                }
-                for (int i = 1; i <= upvalueCount; ++i)
-                {
-                    if (lua_getupvalue(L, oldNamecallIdx, i))
-                        lua_setupvalue(L, hookedNamecallIdx, i);
-                }
-                lua_pushstring(L, ("__namecall"));
-                lua_pushvalue(L, hookedNamecallIdx);
-                const int wasReadonly = lua_getreadonly(L, metatableIdx);
-                if (wasReadonly)
-                    lua_setreadonly(L, metatableIdx, 0);
-                lua_rawset(L, metatableIdx);
-                if (wasReadonly)
-                    lua_setreadonly(L, metatableIdx, 1);
-                lua_pop(L, 1); // fresh closure
-            }
-        }
-        lua_pop(L, 1); // __namecall value
-        lua_pop(L, 1); // metatable
+        Closure* namecall_closure = clvalue(luaA_toobject(L, -1));
+        if (original_namecall == nullptr)
+            original_namecall = namecall_closure->c.f;
+        namecall_closure->c.f = namecall_hook;
+        if (namecall_closure->c.cont == nullptr)
+            namecall_closure->c.cont = namecall_cont;
     }
+    lua_pop(L, 1);
 
     lua_settop(L, original_top);
 }

@@ -172,6 +172,7 @@ int L_ClearCache(lua_State* L);
 int L_IsRenderObj(lua_State* L);
 int L_GetRenderProperty(lua_State* L);
 int L_SetRenderProperty(lua_State* L);
+int L_GetDrawings(lua_State* L);
 
 void ResetLibraryState();
 void register_lib(lua_State* L);

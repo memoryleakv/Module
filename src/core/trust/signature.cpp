@@ -4,7 +4,7 @@
 #include "core/diagnostics/log.hpp"
 #include "core/module_info.hpp"
 #include "core/trust/build_identity.hpp"
-#include "core/trust/orion_pubkey.hpp"
+#include "core/trust/haze_pubkey.hpp"
 
 #include <Windows.h>
 
@@ -129,8 +129,8 @@ std::filesystem::path CurrentModulePath()
 
 bool PublicKeyConfigured()
 {
-    return OrionTrust::PublicKeyPem[0] != '\0' &&
-           std::string(OrionTrust::PublicKeyPem).find("BEGIN PUBLIC KEY") != std::string::npos;
+    return HazeTrust::PublicKeyPem[0] != '\0' &&
+           std::string(HazeTrust::PublicKeyPem).find("BEGIN PUBLIC KEY") != std::string::npos;
 }
 } // namespace
 
@@ -184,8 +184,8 @@ bool VerifyDigestHex(const std::string& sha256Hex, const std::string& signatureH
 
     mbedtls_pk_context pk;
     mbedtls_pk_init(&pk);
-    int parseResult = mbedtls_pk_parse_public_key(&pk, reinterpret_cast<const unsigned char*>(OrionTrust::PublicKeyPem),
-                                                  std::strlen(OrionTrust::PublicKeyPem) + 1);
+    int parseResult = mbedtls_pk_parse_public_key(&pk, reinterpret_cast<const unsigned char*>(HazeTrust::PublicKeyPem),
+                                                  std::strlen(HazeTrust::PublicKeyPem) + 1);
     bool ok = false;
     if (parseResult == 0)
     {
@@ -273,8 +273,7 @@ void StartBackgroundVerify()
                 const std::filesystem::path dllPath = CurrentModulePath();
                 if (dllPath.empty())
                 {
-                    // Manual-mapped loads have no module entry on disk to verify.
-                    LOG_INFO("Signature", "Module path unavailable (manual map); skipping signature verification");
+                    LOG_WARN("Signature", "Could not resolve active module path for verification");
                     return;
                 }
                 const std::filesystem::path sidecarPath = dllPath.wstring() + L".sig";

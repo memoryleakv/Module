@@ -9,9 +9,12 @@
 #include "utils/utils.hpp"
 
 #include <lapi.h>
+#include <lgc.h>
+#include <lmem.h>
+#include <ltable.h>
 
+#include <cstdio>
 #include <mutex>
-#include <unordered_map>
 namespace Debug
 {
 
@@ -25,7 +28,7 @@ struct ProtoProxyData
     int keepRef = LUA_NOREF; // registry ref keeping whatever owns `proto` alive
 };
 
-static constexpr const char* kProtoProxyMtName = "Orion.ProtoProxy";
+static constexpr const char* kProtoProxyMtName = "Haze.ProtoProxy";
 static constexpr const char* kProtoProxyType = "ProtoProxy";
 
 static int32_t proto_instruction_hash(const Proto* p)
@@ -66,82 +69,6 @@ static const char* proto_debug_name(const Proto* p)
     if (p && p->debugname)
         return getstr(p->debugname);
     return "";
-}
-
-// ============================================================================
-// Source spoofing (getspoofsource / setspoofsource)
-//
-// Overrides the chunk source that debug.info / debug.getinfo / debug.getcallstack
-// report, without touching Proto::source, so the chunk keeps decompiling to its
-// real text. Entries are keyed by Proto and fingerprinted (code pointer, size,
-// linedefined) so a Proto freed and a new one allocated at the same address
-// cannot inherit a dead spoof.
-// ============================================================================
-
-struct SpoofedSourceEntry
-{
-    const Instruction* code = nullptr;
-    int sizecode = 0;
-    int linedefined = 0;
-    std::string source;
-};
-
-static constexpr size_t kMaxSpoofedSourceLen = 1u << 20; // 1 MiB
-static constexpr size_t kMaxSpoofedSourceEntries = 4096;
-
-static std::unordered_map<const Proto*, SpoofedSourceEntry> g_SpoofedSources;
-static std::mutex g_SpoofedSourcesMutex;
-
-bool spoofed_source_for(const Proto* p, std::string& out)
-{
-    if (!p)
-        return false;
-    std::lock_guard<std::mutex> guard(g_SpoofedSourcesMutex);
-    auto it = g_SpoofedSources.find(p);
-    if (it == g_SpoofedSources.end())
-        return false;
-    const SpoofedSourceEntry& entry = it->second;
-    if (entry.code != p->code || entry.sizecode != p->sizecode || entry.linedefined != p->linedefined)
-    {
-        g_SpoofedSources.erase(it); // address reused by a different Proto
-        return false;
-    }
-    out = entry.source;
-    return true;
-}
-
-// Resolves a spoof target: Lua function, stack level number, or ProtoProxy.
-static Proto* spoof_target_proto(lua_State* L, int idx)
-{
-    if (is_proto_proxy(L, idx))
-        return check_proto_proxy(L, idx)->proto;
-    if (lua_isfunction(L, idx))
-    {
-        Closure* cl = clvalue(luaA_toobject(L, idx));
-        if (Closure* inner = Closures::loadstring_inner_closure(cl))
-            cl = inner;
-        if (!cl || cl->isC)
-            luaL_argerror(L, idx, ("Lua function expected"));
-        return cl->l.p;
-    }
-    if (lua_isnumber(L, idx))
-    {
-        const int level = static_cast<int>(lua_tointeger(L, idx));
-        if (level <= 0)
-            luaL_argerror(L, idx, ("level out of range"));
-        lua_Debug ar{};
-        if (!lua_getinfo(L, level, ("f"), &ar) || !lua_isfunction(L, -1))
-            luaL_argerror(L, idx, ("invalid level"));
-        Closure* cl = clvalue(luaA_toobject(L, -1));
-        lua_pop(L, 1);
-        if (Closure* inner = Closures::loadstring_inner_closure(cl))
-            cl = inner;
-        if (!cl || cl->isC)
-            luaL_argerror(L, idx, ("level points to c function"));
-        return cl->l.p;
-    }
-    luaL_argerror(L, idx, ("function, level, or ProtoProxy expected"));
-    return nullptr;
 }
 
 static int proto_proxy_index(lua_State* L)
@@ -286,9 +213,7 @@ int push_proto_proxy_info(lua_State* L, int proxyIdx, const char* options)
         {
         case 's':
         {
-            std::string spoofed;
-            const bool isSpoofed = spoofed_source_for(p, spoofed);
-            const char* source = isSpoofed ? spoofed.c_str() : (p && p->source ? getstr(p->source) : "");
+            const char* source = p && p->source ? getstr(p->source) : "";
             if (source[0] == '@' || source[0] == '=')
                 source++;
             lua_pushstring(L, source);
@@ -886,7 +811,7 @@ bool is_internal_stack_frame(CallInfo* ci)
     }
     Proto* proto = closure->l.p;
     const char* source = proto && proto->source ? getstr(proto->source) : nullptr;
-    return source && strcmp(source, ("=hookfunction")) == 0;
+    return source && (strcmp(source, ("=hookfunction")) == 0 || strcmp(source, ("=perf_wrap")) == 0);
 }
 CallInfo* first_caller_ci(lua_State* target)
 {
@@ -1141,9 +1066,7 @@ int debug_getinfo(lua_State* L)
         Proto* p = ud->proto;
         lua_newtable(L);
 
-        std::string spoofed;
-        const bool isSpoofed = spoofed_source_for(p, spoofed);
-        const char* rawSource = isSpoofed ? spoofed.c_str() : (p && p->source ? getstr(p->source) : "");
+        const char* rawSource = p && p->source ? getstr(p->source) : "";
         if (rawSource[0] == '@' || rawSource[0] == '=')
             rawSource++;
         lua_pushstring(L, rawSource);
@@ -1217,32 +1140,10 @@ int debug_getinfo(lua_State* L)
     {
         if (std::strchr(desc, 's'))
         {
-            std::string spoofed;
-            const Proto* proto = nullptr;
-            if (lua_isfunction(L, -2) && !lua_iscfunction(L, -2))
-            {
-                Closure* cl = clvalue(luaA_toobject(L, -2));
-                proto = (cl && !cl->isC) ? cl->l.p : nullptr;
-            }
-            if (spoofed_source_for(proto, spoofed))
-            {
-                const char* src = spoofed.c_str();
-                if (src[0] == '@' || src[0] == '=')
-                    src++;
-                lua_pushstring(L, src);
-                lua_setfield(L, -2, ("source"));
-                char shortSrc[64];
-                strncpy_s(shortSrc, src, _TRUNCATE);
-                lua_pushstring(L, shortSrc);
-                lua_setfield(L, -2, ("short_src"));
-            }
-            else
-            {
-                lua_pushstring(L, ar.source);
-                lua_setfield(L, -2, ("source"));
-                lua_pushstring(L, ar.short_src);
-                lua_setfield(L, -2, ("short_src"));
-            }
+            lua_pushstring(L, ar.source);
+            lua_setfield(L, -2, ("source"));
+            lua_pushstring(L, ar.short_src);
+            lua_setfield(L, -2, ("short_src"));
             lua_pushstring(L, ar.what);
             lua_setfield(L, -2, ("what"));
             lua_pushinteger(L, ar.linedefined);
@@ -1382,81 +1283,6 @@ int debug_setinfo(lua_State* L)
     return 1;
 }
 
-// setspoofsource(target, source) -> boolean
-// target: Lua function, stack level number, or ProtoProxy.
-// source: string to report as this chunk's source, nil clears the spoof.
-int debug_setspoofsource(lua_State* L)
-{
-    luaL_checkany(L, 1);
-    Proto* p = spoof_target_proto(L, 1);
-    if (!p)
-        luaL_argerror(L, 1, ("invalid target"));
-
-    const bool clearing = lua_isnoneornil(L, 2);
-    const char* src = nullptr;
-    size_t len = 0;
-    if (!clearing)
-    {
-        src = luaL_checklstring(L, 2, &len);
-        if (len > kMaxSpoofedSourceLen)
-            luaL_argerror(L, 2, ("source too long"));
-    }
-
-    bool full = false;
-    {
-        std::lock_guard<std::mutex> guard(g_SpoofedSourcesMutex);
-        if (clearing)
-            g_SpoofedSources.erase(p);
-        else if (g_SpoofedSources.find(p) == g_SpoofedSources.end() &&
-                 g_SpoofedSources.size() >= kMaxSpoofedSourceEntries)
-            full = true;
-        else
-        {
-            SpoofedSourceEntry& entry = g_SpoofedSources[p];
-            entry.code = p->code;
-            entry.sizecode = p->sizecode;
-            entry.linedefined = p->linedefined;
-            entry.source.assign(src ? src : "", len);
-        }
-    }
-    if (full)
-        luaL_argerror(L, 1, ("too many spoofed sources"));
-    lua_pushboolean(L, 1);
-    return 1;
-}
-
-// getspoofsource([target]) -> string?
-// No target means the calling chunk.
-int debug_getspoofsource(lua_State* L)
-{
-    const Proto* p = nullptr;
-    if (lua_isnoneornil(L, 1))
-    {
-        lua_Debug ar{};
-        if (lua_getinfo(L, 1, ("f"), &ar) && lua_isfunction(L, -1))
-        {
-            Closure* cl = clvalue(luaA_toobject(L, -1));
-            if (Closure* inner = Closures::loadstring_inner_closure(cl))
-                cl = inner;
-            if (cl && !cl->isC)
-                p = cl->l.p;
-        }
-        if (lua_gettop(L) > 0 && lua_isfunction(L, -1))
-            lua_pop(L, 1);
-    }
-    else
-    {
-        p = spoof_target_proto(L, 1);
-    }
-
-    std::string spoofed;
-    if (spoofed_source_for(p, spoofed))
-        lua_pushlstring(L, spoofed.data(), spoofed.size());
-    else
-        lua_pushnil(L);
-    return 1;
-}
-
 // debug.validlevel(level) -> boolean
 int debug_validlevel(lua_State* L)
 {
@@ -1524,24 +1350,10 @@ int debug_getcallstack(lua_State* L)
         }
 
         // source
+        if (ar.source)
         {
-            std::string spoofed;
-            const Proto* proto = nullptr;
-            if (lua_isfunction(L, -2) && !lua_iscfunction(L, -2))
-            {
-                Closure* cl = clvalue(luaA_toobject(L, -2));
-                proto = (cl && !cl->isC) ? cl->l.p : nullptr;
-            }
-            if (spoofed_source_for(proto, spoofed))
-            {
-                lua_pushlstring(L, spoofed.data(), spoofed.size());
-                lua_setfield(L, -2, "source");
-            }
-            else if (ar.source)
-            {
-                lua_pushstring(L, ar.source);
-                lua_setfield(L, -2, "source");
-            }
+            lua_pushstring(L, ar.source);
+            lua_setfield(L, -2, "source");
         }
         lua_rawseti(L, -3, outIdx++);
         lua_pop(L, 1);
@@ -1553,9 +1365,8 @@ int debug_getcallstack(lua_State* L)
 
 void ResetLibraryState()
 {
-    // Spoofed sources point at protos from the previous session's scripts.
-    std::lock_guard<std::mutex> guard(g_SpoofedSourcesMutex);
-    g_SpoofedSources.clear();
+
+    // Debug has no mutable global state to reset
 }
 static int debug_getsafeenv(lua_State* L)
 {
@@ -1573,7 +1384,8 @@ static int debug_getsafeenv(lua_State* L)
     if (lua_isfunction(L, 1))
     {
         Closure* cl = clvalue(index2addr(L, 1));
-        lua_pushboolean(L, (cl->env && cl->env->safeenv) ? 1 : 0);
+        LuaTable* env = Closures::ResolveOriginalEnv(cl);
+        lua_pushboolean(L, (env && env->safeenv) ? 1 : 0);
         return 1;
     }
     if (lua_isthread(L, 1))
@@ -1640,234 +1452,239 @@ int debug_setmetatable(lua_State* L)
     return 1;
 }
 
-static std::mutex g_memCatMutex;
-static std::unordered_map<lua_State*, std::string> g_memCategories;
+static thread_local std::string t_memoryCategory = "default";
 
-static int debug_getmemorycategory(lua_State* L)
+int debug_profilebegin(lua_State* L)
 {
-    std::lock_guard<std::mutex> lock(g_memCatMutex);
-    auto it = g_memCategories.find(L);
-    if (it == g_memCategories.end() || it->second.empty())
-    {
-        lua_pushstring(L, "default");
-        return 1;
-    }
-    lua_pushlstring(L, it->second.data(), it->second.size());
-    return 1;
-}
-
-static int debug_setmemorycategory(lua_State* L)
-{
-    size_t len = 0;
-    const char* name = luaL_checklstring(L, 1, &len);
-    std::lock_guard<std::mutex> lock(g_memCatMutex);
-    auto it = g_memCategories.find(L);
-    if (it == g_memCategories.end() || it->second.empty())
-        lua_pushstring(L, "default");
-    else
-        lua_pushlstring(L, it->second.data(), it->second.size());
-    g_memCategories[L].assign(name, len);
-    return 1;
-}
-
-static int debug_resetmemorycategory(lua_State* L)
-{
-    std::lock_guard<std::mutex> lock(g_memCatMutex);
-    g_memCategories.erase(L);
+    luaL_checkstring(L, 1);
     return 0;
 }
 
-static int debug_dumpheap(lua_State* L)
+int debug_profileend(lua_State*)
 {
-    const int kb = lua_gc(L, LUA_GCCOUNT, 0);
-    const int rem = lua_gc(L, LUA_GCCOUNTB, 0);
-    const size_t totalBytes = static_cast<size_t>(kb) * 1024 + static_cast<size_t>(rem);
-    lua_pushfstring(L, "heap=%zu bytes (%d KB)", totalBytes, kb);
+    return 0;
+}
+
+int debug_setmemorycategory(lua_State* L)
+{
+    t_memoryCategory = luaL_checkstring(L, 1);
+    return 0;
+}
+
+int debug_getmemorycategory(lua_State* L)
+{
+    lua_pushlstring(L, t_memoryCategory.data(), t_memoryCategory.size());
     return 1;
 }
 
-static int debug_dumpcodesize(lua_State* L)
+int debug_resetmemorycategory(lua_State*)
 {
-    const int kb = lua_gc(L, LUA_GCCOUNT, 0);
-    const int rem = lua_gc(L, LUA_GCCOUNTB, 0);
-    const size_t totalBytes = static_cast<size_t>(kb) * 1024 + static_cast<size_t>(rem);
-    lua_pushfstring(L, "bytes=%zu (%d KB)", totalBytes, kb);
+    t_memoryCategory = "default";
+    return 0;
+}
+
+int debug_dumpcodesize(lua_State* L)
+{
+    if (!L->global)
+    {
+        lua_pushstring(L, "");
+        return 1;
+    }
+
+    struct CodeStats
+    {
+        global_State* g = nullptr;
+        size_t protoCount = 0;
+        size_t codeBytes = 0;
+        size_t constBytes = 0;
+    } stats{L->global};
+
+    const size_t prevThreshold = L->global->GCthreshold;
+    L->global->GCthreshold = SIZE_MAX;
+    luaM_visitgco(
+        L, &stats,
+        [](void* rawCtx, lua_Page*, GCObject* gco) -> bool
+        {
+            auto* s = static_cast<CodeStats*>(rawCtx);
+            if (isdead(s->g, gco))
+                return false;
+            if (gco->gch.tt == LUA_TPROTO)
+            {
+                Proto* p = gco2p(gco);
+                ++s->protoCount;
+                s->codeBytes += static_cast<size_t>(p->sizecode) * sizeof(Instruction);
+                s->constBytes += static_cast<size_t>(p->sizek) * sizeof(TValue);
+            }
+            return false;
+        });
+    L->global->GCthreshold = prevThreshold;
+
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "protos: %zu\ncode_bytes: %zu\nconst_bytes: %zu\n", stats.protoCount,
+                  stats.codeBytes, stats.constBytes);
+    lua_pushstring(L, buf);
     return 1;
 }
 
-static int debug_tracerefs(lua_State* L)
+int debug_dumpheap(lua_State* L)
 {
+    if (!L->global)
+    {
+        lua_pushstring(L, "");
+        return 1;
+    }
+
+    struct HeapStats
+    {
+        global_State* g = nullptr;
+        size_t strings = 0;
+        size_t tables = 0;
+        size_t functions = 0;
+        size_t userdata = 0;
+        size_t threads = 0;
+        size_t protos = 0;
+        size_t buffers = 0;
+        size_t upvals = 0;
+    } stats{L->global};
+
+    const size_t prevThreshold = L->global->GCthreshold;
+    L->global->GCthreshold = SIZE_MAX;
+    luaM_visitgco(
+        L, &stats,
+        [](void* rawCtx, lua_Page*, GCObject* gco) -> bool
+        {
+            auto* s = static_cast<HeapStats*>(rawCtx);
+            if (isdead(s->g, gco))
+                return false;
+            switch (gco->gch.tt)
+            {
+            case LUA_TSTRING:
+                ++s->strings;
+                break;
+            case LUA_TTABLE:
+                ++s->tables;
+                break;
+            case LUA_TFUNCTION:
+                ++s->functions;
+                break;
+            case LUA_TUSERDATA:
+                ++s->userdata;
+                break;
+            case LUA_TTHREAD:
+                ++s->threads;
+                break;
+            case LUA_TBUFFER:
+                ++s->buffers;
+                break;
+            case LUA_TPROTO:
+                ++s->protos;
+                break;
+            case LUA_TUPVAL:
+                ++s->upvals;
+                break;
+            default:
+                break;
+            }
+            return false;
+        });
+    L->global->GCthreshold = prevThreshold;
+
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+                  "total_bytes: %zu\nstrings: %zu\ntables: %zu\nfunctions: %zu\nuserdata: %zu\nthreads: %zu\nbuffers: "
+                  "%zu\nprotos: %zu\nupvals: %zu\n",
+                  L->global->totalbytes, stats.strings, stats.tables, stats.functions, stats.userdata, stats.threads,
+                  stats.buffers, stats.protos, stats.upvals);
+    lua_pushstring(L, buf);
+    return 1;
+}
+
+int debug_tracerefs(lua_State* L)
+{
+    if (lua_gettop(L) < 1 || !L->global)
+        return debug_dumpheap(L);
+
+    const TValue* target = index2addr(L, 1);
+    if (!iscollectable(target))
+    {
+        lua_newtable(L);
+        return 1;
+    }
+
+    GCObject* targetGc = gcvalue(target);
     lua_newtable(L);
+    const int resultIdx = lua_gettop(L);
+
+    struct RefTraceCtx
+    {
+        lua_State* L = nullptr;
+        GCObject* target = nullptr;
+        int resultIdx = 0;
+        int count = 0;
+    } ctx{L, targetGc, resultIdx, 0};
+
+    const size_t prevThreshold = L->global->GCthreshold;
+    L->global->GCthreshold = SIZE_MAX;
+    luaM_visitgco(
+        L, &ctx,
+        [](void* rawCtx, lua_Page*, GCObject* gco) -> bool
+        {
+            auto* c = static_cast<RefTraceCtx*>(rawCtx);
+            if (isdead(c->L->global, gco))
+                return false;
+            if (gco->gch.tt == LUA_TTABLE)
+            {
+                LuaTable* t = gco2h(gco);
+                bool matched = (t->metatable && obj2gco(t->metatable) == c->target);
+                for (int i = 0; i < t->sizearray && !matched; ++i)
+                {
+                    if (iscollectable(&t->array[i]) && gcvalue(&t->array[i]) == c->target)
+                        matched = true;
+                }
+                const int nsize = sizenode(t);
+                for (int i = 0; i < nsize && !matched; ++i)
+                {
+                    const LuaNode* n = &t->node[i];
+                    if (ttisnil(&n->val))
+                        continue;
+                    if ((iscollectable(&n->key) && gcvalue(&n->key) == c->target) ||
+                        (iscollectable(&n->val) && gcvalue(&n->val) == c->target))
+                        matched = true;
+                }
+                if (matched && lua_checkstack(c->L, 2))
+                {
+                    sethvalue(c->L, c->L->top, t);
+                    c->L->top++;
+                    if (!lua_rawequal(c->L, -1, c->resultIdx))
+                        lua_rawseti(c->L, c->resultIdx, ++c->count);
+                    else
+                        lua_pop(c->L, 1);
+                }
+            }
+            return false;
+        });
+    L->global->GCthreshold = prevThreshold;
     return 1;
 }
 
-static int debug_dumprefs(lua_State* L)
+int debug_loadmodule(lua_State* L)
 {
-    lua_newtable(L);
-    return 1;
-}
-
-static int debug_loadmodule(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TUSERDATA);
-    lua_getglobal(L, "require");
+    luaL_checkany(L, 1);
+    lua_getglobal(L, "getscriptclosure");
     if (!lua_isfunction(L, -1))
     {
         lua_pop(L, 1);
-        lua_pushnil(L);
-        return 1;
+        luaL_error(L, "debug.loadmodule: getscriptclosure is unavailable");
+        return 0;
     }
     lua_pushvalue(L, 1);
-    lua_call(L, 1, 1);
+    if (lua_pcall(L, 1, 1, 0) != LUA_OK)
+        lua_error(L);
     return 1;
-}
-
-static int debug_getclosure(lua_State* L)
-{
-    const int level = static_cast<int>(luaL_optinteger(L, 1, 1));
-    lua_Debug ar{};
-    if (!lua_getinfo(L, level, "f", &ar) || lua_isnil(L, -1))
-    {
-        if (lua_isnil(L, -1))
-            lua_pop(L, 1);
-        lua_pushnil(L);
-        return 1;
-    }
-    return 1;
-}
-
-static int debug_getupvaluecount(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TFUNCTION);
-    Closure* cl = clvalue(luaA_toobject(L, 1));
-    lua_pushinteger(L, cl ? cl->nupvalues : 0);
-    return 1;
-}
-
-static int debug_getconstantcount(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TFUNCTION);
-    Closure* cl = clvalue(luaA_toobject(L, 1));
-    if (!cl || cl->isC || !cl->l.p)
-    {
-        lua_pushinteger(L, 0);
-        return 1;
-    }
-    lua_pushinteger(L, cl->l.p->sizek);
-    return 1;
-}
-
-static int debug_getprotocount(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TFUNCTION);
-    Closure* cl = clvalue(luaA_toobject(L, 1));
-    if (!cl || cl->isC || !cl->l.p)
-    {
-        lua_pushinteger(L, 0);
-        return 1;
-    }
-    lua_pushinteger(L, cl->l.p->sizep);
-    return 1;
-}
-
-static int debug_getupvalueid(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TFUNCTION);
-    const int idx = luaL_checkinteger(L, 2);
-    Closure* cl = clvalue(luaA_toobject(L, 1));
-    if (!cl || idx < 1 || idx > cl->nupvalues)
-    {
-        lua_pushnil(L);
-        return 1;
-    }
-    const TValue* uv = cl->isC ? &cl->c.upvals[idx - 1] : &cl->l.uprefs[idx - 1];
-    lua_pushlightuserdata(L, const_cast<TValue*>(uv));
-    return 1;
-}
-
-static int debug_getstacksize(lua_State* L)
-{
-    lua_State* th = lua_isthread(L, 1) ? lua_tothread(L, 1) : L;
-    if (!th || !th->ci || !th->base_ci)
-    {
-        lua_pushinteger(L, 0);
-        return 1;
-    }
-    lua_pushinteger(L, static_cast<int>(th->ci - th->base_ci));
-    return 1;
-}
-
-static int debug_isrunning(lua_State* L)
-{
-    lua_State* th = lua_isthread(L, 1) ? lua_tothread(L, 1) : L;
-    lua_pushboolean(L, th != nullptr && th == L);
-    return 1;
-}
-
-static int debug_getconstanttypes(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TFUNCTION);
-    Closure* cl = clvalue(luaA_toobject(L, 1));
-    lua_newtable(L);
-    if (!cl || cl->isC || !cl->l.p)
-        return 1;
-    Proto* p = cl->l.p;
-    for (int i = 0; i < p->sizek; ++i)
-    {
-        lua_pushstring(L, lua_typename(L, p->k[i].tt));
-        lua_rawseti(L, -2, i + 1);
-    }
-    return 1;
-}
-
-static int debug_getprotoname(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TFUNCTION);
-    Closure* cl = clvalue(luaA_toobject(L, 1));
-    if (!cl)
-    {
-        lua_pushstring(L, "");
-        return 1;
-    }
-    if (cl->isC)
-    {
-        lua_pushstring(L, (cl->c.debugname && cl->c.debugname->data) ? cl->c.debugname->data : "");
-        return 1;
-    }
-    Proto* p = cl->l.p;
-    lua_pushstring(L, (p && p->debugname && p->debugname->data) ? p->debugname->data : "");
-    return 1;
-}
-
-static int debug_getprotosource(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TFUNCTION);
-    Closure* cl = clvalue(luaA_toobject(L, 1));
-    if (!cl || cl->isC || !cl->l.p)
-    {
-        lua_pushstring(L, "");
-        return 1;
-    }
-    Proto* p = cl->l.p;
-    lua_pushstring(L, (p->source && p->source->data) ? p->source->data : "");
-    return 1;
-}
-
-static void register_if_missing(lua_State* L, int tableIdx, const char* name, lua_CFunction fn, int id)
-{
-    lua_getfield(L, tableIdx, name);
-    const bool missing = lua_isnil(L, -1);
-    lua_pop(L, 1);
-    if (missing)
-        Environment->make_table_function(L, name, fn, id);
 }
 
 void register_lib(lua_State* L)
 {
-    {
-        std::lock_guard<std::mutex> lock(g_memCatMutex);
-        g_memCategories.clear();
-    }
     funcnameinc = 0;
     debug_library::initialize(L);
 }
@@ -1910,17 +1727,33 @@ void debug_library::initialize(lua_State* L)
     Environment->make_table_function(L, ("setupvalue"), Debug::debug_setupvalue, Debug::funcnameinc++);
     Environment->make_table_function(L, ("getregistry"), Debug::debug_getregistry, Debug::funcnameinc++);
     Environment->make_table_function(L, ("getsafeenv"), Debug::debug_getsafeenv, Debug::funcnameinc++);
-    Environment->make_table_function(L, ("issafeenv"), Debug::debug_getsafeenv, Debug::funcnameinc++);
     Environment->make_table_function(L, ("isuntouched"), Debug::debug_getsafeenv, Debug::funcnameinc++);
-    Environment->make_global(L, ("isuntouched"), Debug::debug_getsafeenv, Debug::funcnameinc++);
     Environment->make_table_function(L, ("setsafeenv"), Debug::debug_setsafeenv, Debug::funcnameinc++);
     Environment->make_table_function(L, ("setuntouched"), Debug::debug_setsafeenv, Debug::funcnameinc++);
-    Environment->make_global(L, ("setuntouched"), Debug::debug_setsafeenv, Debug::funcnameinc++);
     Environment->make_table_function(L, ("setname"), Closures::setname, Debug::funcnameinc++);
     Environment->make_table_function(L, ("setinfo"), Debug::debug_setinfo, Debug::funcnameinc++);
     Environment->make_table_function(L, ("validlevel"), Debug::debug_validlevel, Debug::funcnameinc++);
     Environment->make_table_function(L, ("isvalidlevel"), Debug::debug_validlevel, Debug::funcnameinc++);
     Environment->make_table_function(L, ("getcallstack"), Debug::debug_getcallstack, Debug::funcnameinc++);
+
+    auto registerFallback = [&](const char* name, lua_CFunction fn)
+    {
+        lua_getfield(L, newDebugIdx, name);
+        const bool missing = lua_isnil(L, -1);
+        lua_pop(L, 1);
+        if (missing)
+            Environment->make_table_function(L, name, fn, Debug::funcnameinc++);
+    };
+    registerFallback("profilebegin", Debug::debug_profilebegin);
+    registerFallback("profileend", Debug::debug_profileend);
+    registerFallback("setmemorycategory", Debug::debug_setmemorycategory);
+    registerFallback("getmemorycategory", Debug::debug_getmemorycategory);
+    registerFallback("resetmemorycategory", Debug::debug_resetmemorycategory);
+    registerFallback("dumpcodesize", Debug::debug_dumpcodesize);
+    registerFallback("dumpheap", Debug::debug_dumpheap);
+    registerFallback("tracerefs", Debug::debug_tracerefs);
+    registerFallback("dumprefs", Debug::debug_tracerefs);
+    registerFallback("loadmodule", Debug::debug_loadmodule);
     Environment->make_global(L, ("isvalidlevel"), Debug::debug_validlevel, Debug::funcnameinc++);
     Environment->make_global(L, ("validlevel"), Debug::debug_validlevel, Debug::funcnameinc++);
     Environment->make_global(L, ("setstack"), Debug::debug_setstack, Debug::funcnameinc++);
@@ -1934,31 +1767,6 @@ void debug_library::initialize(lua_State* L)
     Environment->make_global(L, ("setupvalue"), Debug::debug_setupvalue, Debug::funcnameinc++);
     Environment->make_global(L, ("getupvalues"), Debug::debug_getupvalues, Debug::funcnameinc++);
     Environment->make_global(L, ("getinfo"), Debug::debug_getinfo, Debug::funcnameinc++);
-    Environment->make_global(L, ("setspoofsource"), Debug::debug_setspoofsource, Debug::funcnameinc++);
-    Environment->make_global(L, ("getspoofsource"), Debug::debug_getspoofsource, Debug::funcnameinc++);
-    Debug::register_if_missing(L, newDebugIdx, ("getmemorycategory"), Debug::debug_getmemorycategory,
-                               Debug::funcnameinc++);
-    Debug::register_if_missing(L, newDebugIdx, ("setmemorycategory"), Debug::debug_setmemorycategory,
-                               Debug::funcnameinc++);
-    Debug::register_if_missing(L, newDebugIdx, ("resetmemorycategory"), Debug::debug_resetmemorycategory,
-                               Debug::funcnameinc++);
-    Debug::register_if_missing(L, newDebugIdx, ("dumpheap"), Debug::debug_dumpheap, Debug::funcnameinc++);
-    Debug::register_if_missing(L, newDebugIdx, ("dumpcodesize"), Debug::debug_dumpcodesize, Debug::funcnameinc++);
-    Debug::register_if_missing(L, newDebugIdx, ("tracerefs"), Debug::debug_tracerefs, Debug::funcnameinc++);
-    Debug::register_if_missing(L, newDebugIdx, ("dumprefs"), Debug::debug_dumprefs, Debug::funcnameinc++);
-    Debug::register_if_missing(L, newDebugIdx, ("loadmodule"), Debug::debug_loadmodule, Debug::funcnameinc++);
-    Debug::register_if_missing(L, newDebugIdx, ("getclosure"), Debug::debug_getclosure, Debug::funcnameinc++);
-    Debug::register_if_missing(L, newDebugIdx, ("getupvaluecount"), Debug::debug_getupvaluecount, Debug::funcnameinc++);
-    Debug::register_if_missing(L, newDebugIdx, ("getconstantcount"), Debug::debug_getconstantcount,
-                               Debug::funcnameinc++);
-    Debug::register_if_missing(L, newDebugIdx, ("getprotocount"), Debug::debug_getprotocount, Debug::funcnameinc++);
-    Debug::register_if_missing(L, newDebugIdx, ("getupvalueid"), Debug::debug_getupvalueid, Debug::funcnameinc++);
-    Debug::register_if_missing(L, newDebugIdx, ("getstacksize"), Debug::debug_getstacksize, Debug::funcnameinc++);
-    Debug::register_if_missing(L, newDebugIdx, ("isrunning"), Debug::debug_isrunning, Debug::funcnameinc++);
-    Debug::register_if_missing(L, newDebugIdx, ("getconstanttypes"), Debug::debug_getconstanttypes,
-                               Debug::funcnameinc++);
-    Debug::register_if_missing(L, newDebugIdx, ("getprotoname"), Debug::debug_getprotoname, Debug::funcnameinc++);
-    Debug::register_if_missing(L, newDebugIdx, ("getprotosource"), Debug::debug_getprotosource, Debug::funcnameinc++);
     lua_setreadonly(L, -1, true);
     lua_setglobal(L, ("debug"));
 }

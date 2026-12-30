@@ -1,4 +1,4 @@
-// Orion Dumper - 0.751.0.7511608 - 15544 fflags - 8.31s | https://discord.gg/GSm6gcUA6
+﻿// Orion Dumper - 0.751.0.7511608 - 15544 fflags - 8.31s | https://discord.gg/GSm6gcUA6
 #pragma once
 #include "core/roblox/offsets/client.hpp"
 

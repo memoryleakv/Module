@@ -41,6 +41,8 @@ class EnvironmentAPI
     void ResetState();
 
     int ImportClientGlobals(lua_State* L, LuaTable* Source);
+    void ClearFastPaths(lua_State* L);
+    void RegisterAliases(lua_State* L);
 };
 
 extern EnvironmentAPI* Environment;

@@ -27,6 +27,9 @@ extern std::unordered_map<uintptr_t, std::unordered_map<uintptr_t, bool>> script
 extern std::unordered_map<uintptr_t, std::unordered_map<std::string, CallbackRecord>> callback_values;
 
 bool can_read(uintptr_t address, size_t size = sizeof(uintptr_t)) noexcept;
+bool can_read_with_protect(uintptr_t address, size_t size, DWORD protectMask) noexcept;
+bool read_instance_class_descriptor(uintptr_t instance, uintptr_t& outDesc) noexcept;
+bool read_class_descriptor_name(uintptr_t classDescriptor, char* out, size_t outSize) noexcept;
 
 uintptr_t seh_read_ptr(uintptr_t addr) noexcept;
 bool seh_write_u32(uintptr_t addr, uint32_t val) noexcept;
@@ -42,7 +45,7 @@ static bool CheckPointer(uintptr_t Address);
 const char* get_property_name(uintptr_t prop);
 uintptr_t get_instance_prop_by_name(lua_State* L, uintptr_t instance, const char* propName);
 std::vector<uintptr_t> get_all_properties_for_instance(uintptr_t instance);
-void ResetLibraryState();
+void ResetLibraryState(bool releaseLuaRefs = false);
 void TrackCallbackValue(lua_State* L, int instanceIndex, int propertyIndex, int valueIndex);
 void ClearTrackedCallback(lua_State* L, int instanceIndex, int propertyIndex);
 bool resolve_property(lua_State* L, std::uintptr_t& out_instance, std::uintptr_t& out_prop);

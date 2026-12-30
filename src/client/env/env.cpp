@@ -570,10 +570,6 @@ static void RegisterSnakeCaseAliases(lua_State* L)
         {"console_input", "rconsoleinput"},
         {"console_name", "rconsolename"},
         {"console_print", "rconsoleprint"},
-        {"printconsole", "rconsoleprint"},
-        {"clearconsole", "rconsoleclear"},
-        {"getluaufflag", "getfflag"},
-        {"setluaufflag", "setfflag"},
         {"console_show", "rconsoleshow"},
         {"console_warn", "rconsolewarn"},
         {"clone_ref", "cloneref"},
@@ -584,12 +580,12 @@ static void RegisterSnakeCaseAliases(lua_State* L)
         {"consoleerror", "rconsoleerror"},
         {"consolewarn", "rconsolewarn"},
         {"del_file", "delfile"},
-        {"deletefile", "delfile"},
-        {"delete_file", "delfile"},
         {"detour_function", "hookfunction"},
         {"del_folder", "delfolder"},
         {"do_file", "dofile"},
         {"dumpbytecode", "getfunctionbytecode"},
+        {"dumpfunction", "getfunctionbytecode"},
+        {"dumpscript", "getscriptbytecode"},
         {"filter_gc", "filtergc"},
         {"fire_click_detector", "fireclickdetector"},
         {"fire_proximity_prompt", "fireproximityprompt"},
@@ -608,6 +604,7 @@ static void RegisterSnakeCaseAliases(lua_State* L)
         {"get_executor_version", "getexecutorversion"},
         {"get_fps_cap", "getfpscap"},
         {"getfastflag", "getfflag"},
+        {"get_function_bytecode", "getfunctionbytecode"},
         {"get_function_hash", "getfunctionhash"},
         {"get_gc", "getgc"},
         {"get_gc_objects", "getgc"},
@@ -639,6 +636,8 @@ static void RegisterSnakeCaseAliases(lua_State* L)
         {"get_script_globals", "getscriptglobals"},
         {"get_script_hash", "getscripthash"},
         {"get_script_thread", "getscriptthread"},
+        {"getthreadfromscript", "getscriptthread"},
+        {"get_thread_from_script", "getscriptthread"},
         {"get_scripts", "getscripts"},
         {"get_senv", "getsenv"},
         {"get_signal_arguments", "getsignalarguments"},
@@ -659,6 +658,8 @@ static void RegisterSnakeCaseAliases(lua_State* L)
         {"hook_meta_method", "hookmetamethod"},
         {"hook_metamethod", "hookmetamethod"},
         {"hook_signal", "hooksignal"},
+        {"http_get", "HttpGet"},
+        {"http_post", "HttpPost"},
         {"identify_executor", "identifyexecutor"},
         {"is_c_closure", "iscclosure"},
         {"is_cclosure", "iscclosure"},
@@ -715,12 +716,15 @@ static void RegisterSnakeCaseAliases(lua_State* L)
         {"read_file_async", "readfileasync"},
         {"replace_closure", "replaceclosure"},
         {"restore_closure", "restorefunction"},
+        {"restore_meta_method", "restoremetamethod"},
+        {"restore_metamethod", "restoremetamethod"},
         {"replicate_signal", "replicatesignal"},
         {"restore_signal", "restoresignal"},
         {"restore_func", "restorefunc"},
         {"restore_function", "restorefunction"},
         {"save_instance", "saveinstance"},
         {"save_place", "saveinstance"},
+        {"securecall", "secure_call"},
         {"set_clipboard", "setclipboard"},
         {"set_fps_cap", "setfpscap"},
         {"setfastflag", "setfflag"},
@@ -748,6 +752,49 @@ static void RegisterSnakeCaseAliases(lua_State* L)
         }
         lua_setglobal(L, alias[0]);
     }
+
+    static const char* const kPsmMembers[][2] = {
+        {"get_comm_channel", "get_comm_channel"},
+        {"create_comm_channel", "create_comm_channel"},
+        {"getallthreads", "getallthreads"},
+        {"getactors", "getactors"},
+        {"get_actors", "getactors"},
+        {"getdeletedactors", "getdeletedactors"},
+        {"get_deleted_actors", "getdeletedactors"},
+        {"getactorthreads", "getactorthreads"},
+        {"get_actor_threads", "getactorthreads"},
+        {"isparallel", "isparallel"},
+        {"is_parallel", "isparallel"},
+        {"run_on_actor", "run_on_actor"},
+        {"run_on_thread", "run_on_thread"},
+        {"getfflag", "getfflag"},
+        {"getfastflag", "getfflag"},
+        {"setfflag", "setfflag"},
+        {"setfastflag", "setfflag"},
+        {"getfflagtype", "getfflagtype"},
+        {"getfastflagtype", "getfflagtype"},
+    };
+    lua_newtable(L);
+    for (const auto& entry : kPsmMembers)
+    {
+        lua_getglobal(L, entry[1]);
+        if (!lua_isnil(L, -1))
+            lua_setfield(L, -2, entry[0]);
+        else
+            lua_pop(L, 1);
+    }
+    lua_setreadonly(L, -1, true);
+    lua_setglobal(L, "psm");
+}
+void EnvironmentAPI::ClearFastPaths(lua_State* L)
+{
+    if (L)
+        ClearInstanceFastPaths(L);
+}
+void EnvironmentAPI::RegisterAliases(lua_State* L)
+{
+    if (L)
+        RegisterSnakeCaseAliases(L);
 }
 // The sandbox proxy created by luaL_sandboxthread only reaches the client's
 // globals through its __index metatable. Copying the keys over makes the
@@ -818,15 +865,16 @@ void EnvironmentAPI::initalizeEnvironment(lua_State* L)
     LuaStateProxy::ResetLibraryState();
     Oth::ResetLibrary();
     Websocket::teardown();
-    if (Shared::RobloxPcallRef > LUA_REFNIL && L && Shared::RobloxPcallGlobal == L->global)
+    static global_State* s_robloxPcallGlobal = nullptr;
+    if (Shared::RobloxPcallRef > LUA_REFNIL && L && s_robloxPcallGlobal == L->global)
         lua_unref(L, Shared::RobloxPcallRef);
     Shared::RobloxPcallRef = LUA_NOREF;
-    Shared::RobloxPcallGlobal = nullptr;
+    s_robloxPcallGlobal = nullptr;
     lua_getglobal(L, "pcall");
     if (lua_isfunction(L, -1))
     {
         Shared::RobloxPcallRef = lua_ref(L, -1);
-        Shared::RobloxPcallGlobal = L->global;
+        s_robloxPcallGlobal = L ? L->global : nullptr;
     }
     lua_pop(L, 1);
     ResetState();
@@ -842,6 +890,7 @@ void EnvironmentAPI::initalizeEnvironment(lua_State* L)
     module::core::environment::Instance::register_lib(LuaState);
     module::core::environment::Metatable::register_lib(LuaState);
     module::core::environment::Filesystem::register_lib(LuaState);
+    LOGF("Environment", "initalizeEnvironment: pre-Miscellaneous ok");
     module::core::environment::Miscellaneous::register_lib(LuaState);
     LOGF("Environment", "initalizeEnvironment: Miscellaneous done");
     module::core::environment::Regex::register_lib(LuaState);
@@ -876,10 +925,10 @@ void EnvironmentAPI::initalizeEnvironment(lua_State* L)
     lua_setglobal(L, ("_G"));
     lua_newtable(L);
     lua_setglobal(L, ("shared"));
-    lua_pushcclosure(L, SetSharedGlobal, ("__orion_set_shared"), 0);
-    lua_setglobal(L, ("__orion_set_shared"));
-    lua_pushcclosure(L, SetRequireBypass, ("__orion_require_bypass"), 0);
-    lua_setglobal(L, ("__orion_require_bypass"));
+    lua_pushcclosure(L, SetSharedGlobal, ("__haze_set_shared"), 0);
+    lua_setglobal(L, ("__haze_set_shared"));
+    lua_pushcclosure(L, SetRequireBypass, ("__haze_require_bypass"), 0);
+    lua_setglobal(L, ("__haze_require_bypass"));
     // Signal library (Lua bootstrap)
     // Embedded Lua source: EmbeddedScripts::Id::EnvSignal
     // Embedded Lua source: EmbeddedScripts::Id::EnvWebsocket

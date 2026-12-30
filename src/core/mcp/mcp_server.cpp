@@ -74,7 +74,7 @@ std::deque<uint64_t> g_requestTimes;
 
 // ---------------------------------------------------------------------------
 // Token and info file. A fresh token is written to
-// %LOCALAPPDATA%\Orion\mcp.token once per module process, with a DACL that
+// %LOCALAPPDATA%\Haze\mcp.token once per module process, with a DACL that
 // only grants the current Windows user access. The token stays stable while
 // this process runs so toggling the server off/on does not invalidate config.
 // ---------------------------------------------------------------------------
@@ -84,7 +84,7 @@ std::filesystem::path DataFolder()
     const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, MAX_PATH);
     if (len == 0 || len >= MAX_PATH)
         return {};
-    return std::filesystem::path(std::wstring(buffer, len)) / L"Orion";
+    return std::filesystem::path(std::wstring(buffer, len)) / L"Haze";
 }
 
 std::string RandomHex(size_t bytes)
@@ -634,7 +634,7 @@ const ToolDef kTools[] =
          "even before a game is loaded.",
          R"J({"type":"object","properties":{}})J", EmbeddedScripts::Id::None, true, 0, &NativeGetHealth},
         {"list_instances",
-         "List Orion-injected Roblox instances known from the shared instance registry, including this instance "
+         "List Haze-injected Roblox instances known from the shared instance registry, including this instance "
          "(is_self), "
          "pids, loopback control ports, usernames and place/job ids.",
          R"J({"type":"object","properties":{}})J", EmbeddedScripts::Id::None, true, 0, &NativeListInstances},
@@ -655,7 +655,7 @@ const ToolDef kTools[] =
          EmbeddedScripts::Id::None, false, 0, &NativeExecuteOnInstances},
 };
 
-// Lowercase product name used as the MCP server name ("orion", ...).
+// Lowercase product name used as the MCP server name ("haze", ...).
 std::string ServerName()
 {
     std::string name = ModuleInfo::ExecutorName;
@@ -921,15 +921,6 @@ void HandlePost(const httplib::Request& req, httplib::Response& res)
         return;
     }
 
-    if (!AllowRequest())
-    {
-        res.status = 429;
-        res.set_header("Retry-After", "1");
-        res.set_content("{\"error\":\"rate limit exceeded\"}", "application/json");
-        RecordAudit("http", "-", "rate_limited", 429, ElapsedMs(started));
-        return;
-    }
-
     const std::string auth = req.get_header_value("Authorization");
     static const std::string prefix = "Bearer ";
     if (auth.size() <= prefix.size() || auth.compare(0, prefix.size(), prefix) != 0 ||
@@ -939,6 +930,15 @@ void HandlePost(const httplib::Request& req, httplib::Response& res)
         res.set_header("WWW-Authenticate", "Bearer");
         res.set_content("{\"error\":\"unauthorized\"}", "application/json");
         RecordAudit("http", "-", "unauthorized", 401, ElapsedMs(started));
+        return;
+    }
+
+    if (!AllowRequest())
+    {
+        res.status = 429;
+        res.set_header("Retry-After", "1");
+        res.set_content("{\"error\":\"rate limit exceeded\"}", "application/json");
+        RecordAudit("http", "-", "rate_limited", 429, ElapsedMs(started));
         return;
     }
 
@@ -1023,7 +1023,7 @@ void StartServer()
     }
 
     auto server = std::make_unique<httplib::Server>();
-    server->new_task_queue = [] { return new httplib::ThreadPool(8); };
+    server->new_task_queue = [] { return new httplib::ThreadPool(4); };
     server->set_payload_max_length(8 * 1024 * 1024);
     server->set_read_timeout(10, 0);
     server->set_write_timeout(10, 0);

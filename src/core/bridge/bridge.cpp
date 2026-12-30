@@ -1,6 +1,7 @@
 #include "core/bridge/bridge.hpp"
 
 #include "client/env/hooks/hooks.hpp"
+#include "core/auth/license_guard.hpp"
 #include "core/autoexec/autoexec.hpp"
 #include "core/diagnostics/log.hpp"
 #include "core/diagnostics/secure_file.hpp"
@@ -19,7 +20,6 @@
 
 #include <Windows.h>
 
-#include <bcrypt.h>
 #include <cpp-httplib/httplib.h>
 #include <cpr/cpr.h>
 #include <nlohmann/json.hpp>
@@ -52,55 +52,12 @@ std::unique_ptr<httplib::Server> g_server;
 std::string GenerateToken()
 {
     static const char* const hex = "0123456789abcdef";
-    unsigned char raw[16]{};
-    if (BCryptGenRandom(nullptr, raw, sizeof(raw), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
-    {
-        std::random_device device;
-        for (auto& b : raw)
-            b = static_cast<unsigned char>(device() & 0xFF);
-    }
+    std::random_device device;
     std::string token;
     token.reserve(32);
-    for (unsigned char b : raw)
-    {
-        token.push_back(hex[b >> 4]);
-        token.push_back(hex[b & 0xF]);
-    }
+    for (size_t i = 0; i < 32; ++i)
+        token.push_back(hex[device() & 0xF]);
     return token;
-}
-
-bool ConstantTimeEquals(const std::string& a, const std::string& b)
-{
-    if (a.size() != b.size() || a.empty())
-        return false;
-    unsigned char diff = 0;
-    for (size_t i = 0; i < a.size(); ++i)
-        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
-    return diff == 0;
-}
-
-bool IsLoopbackHost(std::string value)
-{
-    const auto scheme = value.find("://");
-    if (scheme != std::string::npos)
-        value = value.substr(scheme + 3);
-    const auto slash = value.find('/');
-    if (slash != std::string::npos)
-        value.resize(slash);
-    if (!value.empty() && value.front() == '[')
-    {
-        const auto close = value.find(']');
-        value = close == std::string::npos ? value : value.substr(0, close + 1);
-    }
-    else
-    {
-        const auto colon = value.find(':');
-        if (colon != std::string::npos)
-            value.resize(colon);
-    }
-    std::transform(value.begin(), value.end(), value.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return value == "127.0.0.1" || value == "localhost" || value == "[::1]";
 }
 
 std::filesystem::path DataFolder()
@@ -109,18 +66,11 @@ std::filesystem::path DataFolder()
     const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
     if (n == 0 || n >= MAX_PATH)
         return std::filesystem::path(L".");
-    return std::filesystem::path(local) / L"Orion";
+    return std::filesystem::path(local) / L"Haze";
 }
 
 void WriteRegistration(unsigned short port, const std::string& token)
 {
-    wchar_t local[MAX_PATH]{};
-    const DWORD localLen = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
-    if (localLen == 0 || localLen >= MAX_PATH)
-    {
-        LOG_ERROR("Bridge", "LOCALAPPDATA unavailable; refusing bridge registration write");
-        return;
-    }
     std::error_code ec;
     const auto folder = DataFolder();
     std::filesystem::create_directories(folder, ec);
@@ -228,6 +178,7 @@ json SettingsJson()
         {"internalUI", FeatureGates::InternalUI()},
         {"fpsOverlay", FeatureGates::FpsOverlayEnabled()},
         {"mcp", FeatureGates::McpEnabled()},
+        {"spoofPotassium", FeatureGates::SpoofPotassiumEnabled()},
         {"logs", FeatureGates::Logs()},
         {"oth", FeatureGates::OthEnabled()},
         {"raknet", FeatureGates::RaknetEnabled()},
@@ -531,7 +482,7 @@ bool ExplorerDelete(const json& params, json& out, std::string& error)
 
 bool EmulatorStateJson(json& out)
 {
-    const orion::emu_api::Api* api = EmuBridge::Api();
+    const haze::emu_api::Api* api = EmuBridge::Api();
     if (!api)
     {
         out = json{{"attached", false}};
@@ -547,7 +498,7 @@ bool EmulatorStateJson(json& out)
         flags.push_back(json{
             {"name", f.name ? f.name : ""},
             {"mask", f.mask},
-            {"effect", f.effect == orion::emu_api::Effect::Live ? "live" : "next launch"},
+            {"effect", f.effect == haze::emu_api::Effect::Live ? "live" : "next launch"},
             {"note", f.note ? f.note : ""},
             {"value", value},
         });
@@ -856,6 +807,8 @@ json Dispatch(const std::string& method, const json& params, bool& ok, std::stri
                     FeatureGates::SetFpsOverlayEnabled(value);
                 else if (key == "mcp")
                     FeatureGates::SetMcpEnabled(value);
+                else if (key == "spoofPotassium")
+                    FeatureGates::SetSpoofPotassiumEnabled(value);
                 else if (key == "logs")
                     FeatureGates::SetLogsEnabled(value);
                 else if (key == "oth")
@@ -970,7 +923,7 @@ json Dispatch(const std::string& method, const json& params, bool& ok, std::stri
         }
         if (method == "emulator.setflag")
         {
-            const orion::emu_api::Api* api = EmuBridge::Api();
+            const haze::emu_api::Api* api = EmuBridge::Api();
             if (!api || !api->flag_set)
             {
                 ok = false;
@@ -983,7 +936,7 @@ json Dispatch(const std::string& method, const json& params, bool& ok, std::stri
         }
         if (method == "emulator.console")
         {
-            const orion::emu_api::Api* api = EmuBridge::Api();
+            const haze::emu_api::Api* api = EmuBridge::Api();
             if (!api || !api->console)
             {
                 ok = false;
@@ -1020,7 +973,7 @@ json Dispatch(const std::string& method, const json& params, bool& ok, std::stri
                                     return;
                                 }
                             }
-                            const orion::emu_api::Api* current = EmuBridge::Api();
+                            const haze::emu_api::Api* current = EmuBridge::Api();
                             if (current && current->console)
                                 current->console(want);
                         }
@@ -1031,7 +984,7 @@ json Dispatch(const std::string& method, const json& params, bool& ok, std::stri
         }
         if (method == "emulator.seed")
         {
-            const orion::emu_api::Api* api = EmuBridge::Api();
+            const haze::emu_api::Api* api = EmuBridge::Api();
             if (!api || !api->seed_set)
             {
                 ok = false;
@@ -1098,6 +1051,12 @@ json Dispatch(const std::string& method, const json& params, bool& ok, std::stri
         }
         if (method == "dispatch.exec")
         {
+            if (!LicenseGuard::IsAuthorized())
+            {
+                ok = false;
+                error = "License unauthorized or expired: " + LicenseGuard::FailureReason();
+                return json::object();
+            }
             const std::string code = params.value("code", std::string{});
             if (code.empty())
             {
@@ -1233,17 +1192,8 @@ void HandlePost(const httplib::Request& req, httplib::Response& res)
         std::lock_guard<std::mutex> lock(g_tokenMutex);
         token = g_token;
     }
-    if (!IsLoopbackHost(req.get_header_value("Host")) ||
-        (req.has_header("Origin") && !IsLoopbackHost(req.get_header_value("Origin"))))
-    {
-        res.status = 403;
-        res.set_content(json{{"ok", false}, {"error", "Forbidden host"}}.dump(), "application/json");
-        return;
-    }
     const std::string auth = req.get_header_value("Authorization");
-    static const std::string bearerPrefix = "Bearer ";
-    if (auth.size() <= bearerPrefix.size() || auth.compare(0, bearerPrefix.size(), bearerPrefix) != 0 ||
-        !ConstantTimeEquals(auth.substr(bearerPrefix.size()), token))
+    if (auth != "Bearer " + token)
     {
         res.status = 401;
         res.set_content(json{{"ok", false}, {"error", "Unauthorized"}}.dump(), "application/json");

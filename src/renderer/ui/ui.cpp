@@ -43,20 +43,15 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <iterator>
 #include <mutex>
 #include <sstream>
 #include <thread>
-#include <unordered_map>
 #include <unordered_set>
-#include <utility>
-#include <vector>
 
 std::deque<module::core::graphics::ui::ui_instruction_t> module::core::graphics::ui::ui_queue;
 std::mutex module::core::graphics::ui::ui_queue_mutex;
@@ -614,6 +609,9 @@ struct pending_toast_t
 {
     std::string title;
     std::string content;
+    std::string badge;
+    int type = 4; // ImGuiToastType_Info
+    int dismiss_ms = 4000;
 };
 
 std::mutex& toast_mutex()
@@ -671,7 +669,16 @@ void module::core::graphics::ui::c_ui::queue_toast(const std::string& title, con
     }
     if (toast_queue().size() >= kMaxQueuedToasts)
         toast_queue().pop_front();
-    toast_queue().push_back({title, content});
+    toast_queue().push_back({title, content, {}, ImGuiToastType_Info, 2400});
+    g_toast_pending.store(true, std::memory_order_release);
+}
+
+void module::core::graphics::ui::c_ui::queue_loaded_toast(const std::string& badge, const std::string& subtitle)
+{
+    std::lock_guard<std::mutex> lock(toast_mutex());
+    if (toast_queue().size() >= kMaxQueuedToasts)
+        toast_queue().pop_front();
+    toast_queue().push_back({"Haze Loaded", subtitle, badge, ImGuiToastType_Haze, 3800});
     g_toast_pending.store(true, std::memory_order_release);
 }
 
@@ -703,9 +710,11 @@ void module::core::graphics::ui::c_ui::flush_toasts()
         }
         if (duplicate)
             continue;
-        ImGuiToast entry(ImGuiToastType_Info, 4000);
+        ImGuiToast entry(toast.type, toast.dismiss_ms);
         entry.set_title("%s", toast.title.c_str());
         entry.set_content("%s", toast.content.c_str());
+        if (!toast.badge.empty())
+            entry.set_badge(toast.badge.c_str());
         ImGui::InsertNotification(entry);
     }
 }
@@ -1101,7 +1110,7 @@ bool winhttp_get_bytes(const std::string& url, std::string& out, size_t max_byte
     const std::string path = path_start == std::string::npos ? "/" : url.substr(path_start);
     const std::wstring whost(host.begin(), host.end());
     const std::wstring wpath(path.begin(), path.end());
-    HINTERNET session = WinHttpOpen(L"OrionExecutor/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+    HINTERNET session = WinHttpOpen(L"HazeExecutor/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
                                     WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session)
         return false;
@@ -1153,91 +1162,6 @@ bool winhttp_get_bytes(const std::string& url, std::string& out, size_t max_byte
     return ok;
 }
 
-// The in-game LocalPlayer is only reachable while a Roblox session exists, so the last seen profile
-// (UserId, @username, display name) and avatar are cached next to the data folders and shown on the home menu.
-std::filesystem::path profile_cache_root()
-{
-    if (Shared::scripts_folder.empty())
-        return {};
-    return Shared::scripts_folder.parent_path();
-}
-
-void save_profile_cache(uint64_t uid, const std::string& name, const std::string& display)
-{
-    const auto root = profile_cache_root();
-    if (root.empty() || uid == 0)
-        return;
-    std::ofstream f(root / "profile.cache", std::ios::binary | std::ios::trunc);
-    if (f)
-        f << uid << '\n' << name << '\n' << display << '\n';
-}
-
-void save_avatar_cache(uint64_t uid, const std::string& bytes)
-{
-    const auto root = profile_cache_root();
-    if (root.empty() || uid == 0 || bytes.size() < 16)
-        return;
-    std::ofstream f(root / "avatar.cache", std::ios::binary | std::ios::trunc);
-    if (f)
-    {
-        f << uid << '\n';
-        f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    }
-}
-
-void discover_profile_from_logs();
-
-void load_profile_cache_once()
-{
-    static bool loaded = false;
-    if (loaded)
-        return;
-    const auto root = profile_cache_root();
-    if (root.empty())
-        return; // data folders not initialised yet; try again next frame
-    loaded = true;
-    uint64_t uid = 0;
-    {
-        std::ifstream f(root / "profile.cache", std::ios::binary);
-        std::string uid_line, name, display;
-        if (f && std::getline(f, uid_line) && std::getline(f, name) && std::getline(f, display))
-        {
-            uid = std::strtoull(uid_line.c_str(), nullptr, 10);
-            std::lock_guard<std::mutex> lock(g_localplayer_mutex);
-            if (uid != 0 && g_localplayer_userid == 0)
-            {
-                g_localplayer_userid = uid;
-                if (!name.empty())
-                    g_localplayer_name = name;
-                if (!display.empty())
-                    g_localplayer_display = display;
-            }
-            else
-                uid = 0;
-        }
-    }
-    if (uid == 0)
-    {
-        discover_profile_from_logs();
-        return;
-    }
-    std::ifstream a(root / "avatar.cache", std::ios::binary);
-    std::string uid_line;
-    if (a && std::getline(a, uid_line) && std::strtoull(uid_line.c_str(), nullptr, 10) == uid)
-    {
-        std::string bytes((std::istreambuf_iterator<char>(a)), std::istreambuf_iterator<char>());
-        if (bytes.size() >= 16 && bytes.size() <= 4 * 1024 * 1024)
-        {
-            std::lock_guard<std::mutex> lock(g_avatar_pending_mutex);
-            if (g_avatar_pending_bytes.empty())
-            {
-                g_avatar_pending_bytes = std::move(bytes);
-                g_avatar_pending_uid = uid;
-            }
-        }
-    }
-}
-
 // Returns true when image bytes were queued for the render thread. The thumbnail API answers
 // "Pending" for avatars it has not rendered yet and rate-limits bursts, so callers retry with backoff.
 bool fetch_localplayer_avatar(uint64_t userid)
@@ -1248,19 +1172,13 @@ bool fetch_localplayer_avatar(uint64_t userid)
     std::string json;
     const std::string api = "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=" + std::to_string(userid) +
                             "&size=150x150&format=Png&isCircular=false";
-    if (winhttp_get_bytes(api, json, 256 * 1024) && json.find("Completed") != std::string::npos)
+    if (winhttp_get_bytes(api, json, 256 * 1024) && json.find("\"state\":\"Completed\"") != std::string::npos)
     {
-        const size_t pos = json.find("\"imageUrl\"");
-        size_t url_start = std::string::npos;
+        const std::string key = "\"imageUrl\":\"";
+        const size_t pos = json.find(key);
         if (pos != std::string::npos)
         {
-            const size_t colon = json.find(':', pos);
-            const size_t quote = colon == std::string::npos ? colon : json.find('"', colon);
-            if (quote != std::string::npos)
-                url_start = quote + 1;
-        }
-        if (url_start != std::string::npos)
-        {
+            const size_t url_start = pos + key.size();
             const size_t url_end = json.find('"', url_start);
             if (url_end != std::string::npos && url_end > url_start)
             {
@@ -1289,196 +1207,13 @@ bool fetch_localplayer_avatar(uint64_t userid)
             bytes.clear();
     }
     if (bytes.size() < 16)
-    {
-        LOGF("Profile", "avatar fetch failed for user %llu (api reply: %.120s)",
-             static_cast<unsigned long long>(userid), json.c_str());
         return false;
-    }
-    LOGF("Profile", "avatar downloaded for user %llu (%zu bytes)", static_cast<unsigned long long>(userid),
-         bytes.size());
-    save_avatar_cache(userid, bytes);
     // Never touch the D3D11 device from this worker thread. The render thread
     // uploads the pending bytes on its next frame.
     std::lock_guard<std::mutex> lock(g_avatar_pending_mutex);
     g_avatar_pending_bytes = std::move(bytes);
     g_avatar_pending_uid = userid;
     return true;
-}
-
-// Starts (at most one) background avatar download for the given UserId, with backoff after failures.
-void maybe_fetch_avatar(uint64_t uid)
-{
-    if (uid == 0 || g_localplayer_avatar_userid.load(std::memory_order_acquire) == uid)
-        return;
-    if (g_avatar_fail_uid.exchange(uid, std::memory_order_acq_rel) != uid)
-    {
-        g_avatar_fail_count.store(0, std::memory_order_release);
-        g_avatar_next_try_tick.store(0, std::memory_order_release);
-    }
-    if (GetTickCount64() < g_avatar_next_try_tick.load(std::memory_order_acquire) ||
-        g_avatar_fetch_busy.exchange(true, std::memory_order_acq_rel))
-        return;
-    std::thread(
-        [uid]()
-        {
-            const bool ok = fetch_localplayer_avatar(uid);
-            const uint32_t fails = ok ? 0 : g_avatar_fail_count.fetch_add(1, std::memory_order_acq_rel) + 1;
-            g_avatar_fail_count.store(fails, std::memory_order_release);
-            // Success: leave time for the render thread to upload before any re-fetch.
-            const uint64_t wait_ms = ok ? 15000ull : ((std::min<uint64_t>)(60000ull, 2000ull << (std::min)(fails, 5u)));
-            g_avatar_next_try_tick.store(GetTickCount64() + wait_ms, std::memory_order_release);
-            g_avatar_fetch_busy.store(false, std::memory_order_release);
-        })
-        .detach();
-}
-
-// First launch with no cache: the Roblox client writes the signed-in account into its own logs
-// (%LOCALAPPDATA%\Roblox\logs). Heuristic, verified only against the formats listed in
-// scan_text_for_user_ids; the public users API then supplies the name and display name.
-struct LogUserIds
-{
-    uint64_t join_id = 0;                        // last "UserId":N next to "UserName": (join ticket JSON)
-    std::unordered_map<uint64_t, int> id_counts; // "userid: N" occurrences
-};
-
-void scan_text_for_user_ids(const std::string& raw, LogUserIds& out)
-{
-    std::string t(raw);
-    for (char& c : t)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    auto parse_digits = [&](size_t pos, uint64_t& value) -> bool
-    {
-        while (pos < t.size() && (t[pos] == ' ' || t[pos] == '"'))
-            ++pos;
-        uint64_t v = 0;
-        size_t n = 0;
-        while (pos < t.size() && t[pos] >= '0' && t[pos] <= '9' && n < 16)
-        {
-            v = v * 10 + static_cast<uint64_t>(t[pos] - '0');
-            ++pos;
-            ++n;
-        }
-        if (n == 0 || v == 0 || v > (1ull << 53))
-            return false;
-        value = v;
-        return true;
-    };
-    // Join ticket JSON: "UserId":123,"UserName":"..." (also URL-encoded as %22UserId%22%3a123).
-    for (const char* needle : {"\"userid\":", "%22userid%22%3a"})
-    {
-        const size_t len = std::strlen(needle);
-        for (size_t pos = t.find(needle); pos != std::string::npos; pos = t.find(needle, pos + len))
-        {
-            uint64_t v = 0;
-            const std::string window = t.substr(pos, 160);
-            if (parse_digits(pos + len, v) && (window.find("\"username\"") != std::string::npos ||
-                                               window.find("%22username%22") != std::string::npos))
-                out.join_id = v;
-        }
-    }
-    for (size_t pos = t.find("userid:"); pos != std::string::npos; pos = t.find("userid:", pos + 7))
-    {
-        uint64_t v = 0;
-        if (parse_digits(pos + 7, v))
-            ++out.id_counts[v];
-    }
-}
-
-void discover_profile_from_logs()
-{
-    std::thread(
-        []()
-        {
-            char local[MAX_PATH]{};
-            if (!GetEnvironmentVariableA("LOCALAPPDATA", local, MAX_PATH))
-                return;
-            const std::filesystem::path dir = std::filesystem::path(local) / "Roblox" / "logs";
-            std::error_code ec;
-            std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> files;
-            for (const auto& e : std::filesystem::directory_iterator(dir, ec))
-            {
-                std::error_code fe;
-                if (!e.is_regular_file(fe))
-                    continue;
-                const auto ext = e.path().extension().string();
-                if (ext == ".log" || ext == ".txt")
-                    files.emplace_back(e.last_write_time(fe), e.path());
-            }
-            std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-            if (files.size() > 4)
-                files.resize(4);
-            LogUserIds ids;
-            for (const auto& f : files)
-            {
-                std::ifstream in(f.second, std::ios::binary);
-                if (!in)
-                    continue;
-                constexpr std::streamoff kChunk = 1024 * 1024;
-                in.seekg(0, std::ios::end);
-                const std::streamoff size = in.tellg();
-                std::string head(static_cast<size_t>((std::min)(size, kChunk)), '\0');
-                in.seekg(0);
-                in.read(head.data(), static_cast<std::streamsize>(head.size()));
-                head.resize(static_cast<size_t>(in.gcount()));
-                scan_text_for_user_ids(head, ids);
-                if (size > kChunk)
-                {
-                    std::string tail(static_cast<size_t>((std::min)(size - kChunk, kChunk)), '\0');
-                    in.clear();
-                    in.seekg(size - static_cast<std::streamoff>(tail.size()));
-                    in.read(tail.data(), static_cast<std::streamsize>(tail.size()));
-                    tail.resize(static_cast<size_t>(in.gcount()));
-                    scan_text_for_user_ids(tail, ids);
-                }
-                if (ids.join_id != 0)
-                    break; // newest file with a join ticket wins
-            }
-            uint64_t uid = ids.join_id;
-            if (uid == 0)
-            {
-                int best = 0;
-                for (const auto& [id, count] : ids.id_counts)
-                    if (count > best)
-                    {
-                        best = count;
-                        uid = id;
-                    }
-            }
-            if (uid == 0)
-            {
-                LOGF("Profile", "no signed-in UserId found in %zu Roblox log file(s)", files.size());
-                return;
-            }
-            LOGF("Profile", "UserId %llu taken from the Roblox logs (%s)", static_cast<unsigned long long>(uid),
-                 ids.join_id ? "join ticket" : "most frequent userid");
-            std::string body;
-            std::string name, display;
-            if (winhttp_get_bytes("https://users.roblox.com/v1/users/" + std::to_string(uid), body, 64 * 1024))
-            {
-                const auto j = nlohmann::json::parse(body, nullptr, false);
-                if (j.is_object())
-                {
-                    name = j.value("name", "");
-                    display = j.value("displayName", "");
-                }
-            }
-            if (name.empty())
-            {
-                LOGF("Profile", "users API gave no name for %llu", static_cast<unsigned long long>(uid));
-                return;
-            }
-            {
-                std::lock_guard<std::mutex> lock(g_localplayer_mutex);
-                if (g_localplayer_userid != 0)
-                    return; // a live session already supplied the profile
-                g_localplayer_userid = uid;
-                g_localplayer_name = name;
-                g_localplayer_display = display.empty() ? name : display;
-            }
-            save_profile_cache(uid, name, display.empty() ? name : display);
-            maybe_fetch_avatar(uid);
-        })
-        .detach();
 }
 
 void request_localplayer_profile()
@@ -1500,37 +1235,53 @@ void request_localplayer_profile()
                     "if not ok or not plr then return nil end\n"
                     "return plr.UserId, plr.Name, plr.DisplayName\n";
                 lua_pushstring(L, kSrc);
-                lua_pushstring(L, "orion_localplayer_profile");
+                lua_pushstring(L, "haze_localplayer_profile");
                 if (lua_pcall(L, 2, 1, 0) == LUA_OK && lua_isfunction(L, -1))
                 {
                     if (lua_pcall(L, 0, 3, 0) == LUA_OK && lua_isnumber(L, -3))
                     {
-                        // lua_tointeger is 32-bit in Luau; UserIds above 2^31 must go through the double.
-                        const double uid_num = lua_tonumber(L, -3);
-                        const uint64_t uid = uid_num > 0 ? static_cast<uint64_t>(uid_num) : 0;
+                        const uint64_t uid = static_cast<uint64_t>(lua_tointeger(L, -3));
                         const char* name = lua_isstring(L, -2) ? lua_tostring(L, -2) : nullptr;
                         const char* disp = lua_isstring(L, -1) ? lua_tostring(L, -1) : nullptr;
                         uint64_t previous = 0;
-                        bool changed = false;
                         {
                             std::lock_guard<std::mutex> lock(g_localplayer_mutex);
                             previous = g_localplayer_userid;
                             g_localplayer_userid = uid;
-                            if (name && name[0] && g_localplayer_name != name)
-                            {
+                            if (name && name[0])
                                 g_localplayer_name = name;
-                                changed = true;
-                            }
-                            if (disp && disp[0] && g_localplayer_display != disp)
-                            {
+                            if (disp && disp[0])
                                 g_localplayer_display = disp;
-                                changed = true;
-                            }
-                            changed = changed || uid != previous;
                         }
-                        if (changed)
-                            save_profile_cache(uid, name ? name : "", disp ? disp : "");
-                        maybe_fetch_avatar(uid);
+                        if (uid != 0 && g_localplayer_avatar_userid.load(std::memory_order_acquire) != uid)
+                        {
+                            if (g_avatar_fail_uid.exchange(uid, std::memory_order_acq_rel) != uid)
+                            {
+                                g_avatar_fail_count.store(0, std::memory_order_release);
+                                g_avatar_next_try_tick.store(0, std::memory_order_release);
+                            }
+                            const uint64_t tick = GetTickCount64();
+                            if (tick >= g_avatar_next_try_tick.load(std::memory_order_acquire) &&
+                                !g_avatar_fetch_busy.exchange(true, std::memory_order_acq_rel))
+                            {
+                                std::thread(
+                                    [uid]()
+                                    {
+                                        const bool ok = fetch_localplayer_avatar(uid);
+                                        const uint32_t fails =
+                                            ok ? 0 : g_avatar_fail_count.fetch_add(1, std::memory_order_acq_rel) + 1;
+                                        g_avatar_fail_count.store(fails, std::memory_order_release);
+                                        // Success: leave time for the render thread to upload before any re-fetch.
+                                        const uint64_t wait_ms =
+                                            ok ? 15000ull
+                                               : ((std::min<uint64_t>)(60000ull, 2000ull << (std::min)(fails, 5u)));
+                                        g_avatar_next_try_tick.store(GetTickCount64() + wait_ms,
+                                                                     std::memory_order_release);
+                                        g_avatar_fetch_busy.store(false, std::memory_order_release);
+                                    })
+                                    .detach();
+                            }
+                        }
                     }
                 }
             }
@@ -1611,8 +1362,9 @@ void module::core::graphics::ui::c_ui::initialize()
 {
     blaze::load();
     apply_blaze_style();
+    ImGui::notify_host::g_brand_texture = c_ui::haze_mark_atlas;
     if (!load_editor_tabs_from_disk())
-        add_tab("Untitled tab", "print(\"Orion ready\")");
+        add_tab("Untitled tab", "print(\"Haze ready\")");
 }
 
 // Game console (LogService output shown under the editor)
@@ -3098,6 +2850,7 @@ float g_scale = 1.0f;
 float g_win_x = 0.0f, g_win_y = 0.0f, g_win_w = 0.0f, g_win_h = 0.0f;
 DrawIconFn g_draw_icon = nullptr;
 int g_icon_info = 0, g_icon_success = 0, g_icon_warn = 0, g_icon_error = 0;
+void* g_brand_texture = nullptr;
 } // namespace ImGui::notify_host
 
 namespace
@@ -6159,7 +5912,7 @@ void tool_apply_highlight(lua_State* L, int inst_idx)
         "local inst = ...\n"
         "local ok, hl = pcall(function()\n"
         "    local h = Instance.new('Highlight')\n"
-        "    h.Name = 'OrionSelection'\n"
+        "    h.Name = 'HazeSelection'\n"
         "    h.Adornee = inst\n"
         "    h.FillColor = Color3.fromRGB(85, 150, 255)\n"
         "    h.FillTransparency = 0.72\n"
@@ -6178,7 +5931,7 @@ void tool_apply_highlight(lua_State* L, int inst_idx)
         return;
     }
     lua_pushlstring(L, kHighlightScript, strlen(kHighlightScript));
-    lua_pushstring(L, "orion_highlight");
+    lua_pushstring(L, "haze_highlight");
     if (lua_pcall(L, 2, 1, 0) != LUA_OK || !lua_isfunction(L, -1))
     {
         lua_settop(L, top);
@@ -6213,7 +5966,7 @@ bool tool_load_script(lua_State* L, int script_id, const char* body)
         return false;
     }
     lua_pushlstring(L, source.data(), source.size());
-    lua_pushstring(L, "orion_tool");
+    lua_pushstring(L, "haze_tool");
     if (lua_pcall(L, 2, 1, 0) != LUA_OK)
     {
         lua_settop(L, top);
@@ -6538,7 +6291,7 @@ void explorer_launch_decompile_thread(std::string bytecode, std::string script_n
             if (status == 200)
             {
                 char header[512];
-                snprintf(header, sizeof(header), "-- Decompiled by Orion in %.1fs\n-- Source: %s\n\n", elapsed,
+                snprintf(header, sizeof(header), "-- Decompiled by Haze in %.1fs\n-- Source: %s\n\n", elapsed,
                          script_name.c_str());
                 result.source = std::string(header) + source;
             }
@@ -7164,7 +6917,7 @@ bool module::core::graphics::ui::c_ui::has_persistent_overlay()
            g_script_window_count.load(std::memory_order_relaxed) > 0;
 }
 
-// ----- External UI (OrionUI) mode ------------------------------------------
+// ----- External UI (Haze UI) mode ------------------------------------------
 bool module::core::graphics::ui::IsExternalUIMode()
 {
     return g_external_ui_mode.load(std::memory_order_acquire);
@@ -7243,7 +6996,7 @@ void external_tool_select_path(const std::vector<std::string>& parts, const std:
             if (lua_isfunction(L, -1))
             {
                 lua_pushlstring(L, src.data(), src.size());
-                lua_pushstring(L, "orion_external_select");
+                lua_pushstring(L, "haze_external_select");
                 if (lua_pcall(L, 2, 1, 0) == LUA_OK && lua_isfunction(L, -1))
                 {
                     if (lua_pcall(L, 0, 1, 0) == LUA_OK && lua_type(L, -1) == LUA_TUSERDATA)
@@ -7334,14 +7087,16 @@ bool module::core::graphics::ui::c_ui::floating_window_focused()
     if (!ctx || !ctx->NavWindow || !ctx->NavWindow->Name)
         return false;
     const char* name = ctx->NavWindow->Name;
-    return std::strstr(name, "###orion_property_") != nullptr || std::strstr(name, "###orion_script_") != nullptr;
+    return std::strstr(name, "###haze_property_") != nullptr || std::strstr(name, "###haze_script_") != nullptr;
 }
 
 void module::core::graphics::ui::c_ui::draw()
 {
     using namespace ImGui;
 
-    // Wire Solar icons for toast notifications (draw_solar_icon is defined below).
+    // Wire Solar icons & brand mark for toast notifications.
+    if (!notify_host::g_brand_texture && c_ui::haze_mark_atlas)
+        notify_host::g_brand_texture = c_ui::haze_mark_atlas;
     if (!notify_host::g_draw_icon)
     {
         notify_host::g_draw_icon = [](ImDrawList* dl, int icon, ImVec2 center, float size, ImU32 col)
@@ -7358,11 +7113,13 @@ void module::core::graphics::ui::c_ui::draw()
     if (!panel_allowed)
         set_ui_panel_shown(false);
 
-    // The renderer scales every vertex's alpha by ui_alpha. No fade in/out:
-    // the panel appears and disappears instantly.
+    // Eased fade in/out; the renderer scales every vertex's alpha by ui_alpha.
     const bool panel_shown = ui_panel_shown();
     const float fade_target = (panel_shown && panel_allowed) ? 1.0f : 0.0f;
-    ui_alpha = fade_target;
+    const float fade_dt = ImMin(GetIO().DeltaTime, 0.1f);
+    ui_alpha += (fade_target - ui_alpha) * ImMin(1.0f, fade_dt * 16.0f);
+    if (ImFabs(fade_target - ui_alpha) < 0.003f)
+        ui_alpha = fade_target;
     const bool main_panel_visible = (panel_shown && panel_allowed) || ui_alpha > 0.001f;
     if (!main_panel_visible && !has_persistent_overlay())
         return;
@@ -7377,7 +7134,6 @@ void module::core::graphics::ui::c_ui::draw()
         for (auto& f : opened)
             add_tab(f.name, f.content);
     }
-    load_profile_cache_once();
     {
         std::string bytes;
         uint64_t uid = 0;
@@ -7551,7 +7307,7 @@ void module::core::graphics::ui::c_ui::draw()
         PushStyleColor(ImGuiCol_Border, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
         PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
 
-        if (Begin("##orion_root", nullptr,
+        if (Begin("##haze_root", nullptr,
                   ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar |
                       ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoDocking |
                       ImGuiWindowFlags_NoBringToFrontOnFocus))
@@ -7709,16 +7465,16 @@ void module::core::graphics::ui::c_ui::draw()
                     drag_window();
                 const float mark_sz = 30.0f * scale;
                 const float brand_cy = s_org.y + 34.0f * scale;
-                draw_solar_icon(sdl, ICON_ORION_MARK, ImVec2(s_org.x + 18.0f * scale + mark_sz * 0.5f, brand_cy),
+                draw_solar_icon(sdl, ICON_HAZE_MARK, ImVec2(s_org.x + 18.0f * scale + mark_sz * 0.5f, brand_cy),
                                 mark_sz, kAccent);
                 {
                     ImFont* bf = blaze_brand_font();
                     const float bw_sz = 18.5f * scale;
-                    const float bw_h = bf->CalcTextSizeA(bw_sz, FLT_MAX, 0.0f, "ORION").y;
+                    const float bw_h = bf->CalcTextSizeA(bw_sz, FLT_MAX, 0.0f, "HAZE").y;
                     blaze_text_tracked(
                         sdl, bf, bw_sz,
                         ImVec2(s_org.x + 18.0f * scale + mark_sz + 10.0f * scale, brand_cy - bw_h * 0.5f), kTextPrimary,
-                        "ORION", 2.0f * scale);
+                        "HAZE", 2.0f * scale);
                 }
 
                 static const char* const kNavLabels[6] = {"Editor",   "Console",    "Scripts",
@@ -8009,7 +7765,7 @@ void module::core::graphics::ui::c_ui::draw()
                         SYSTEMTIME st{};
                         GetLocalTime(&st);
                         char name[64]{};
-                        snprintf(name, sizeof(name), "orion_log_%04u%02u%02u_%02u%02u%02u.log", st.wYear, st.wMonth,
+                        snprintf(name, sizeof(name), "haze_log_%04u%02u%02u_%02u%02u%02u.log", st.wYear, st.wMonth,
                                  st.wDay, st.wHour, st.wMinute, st.wSecond);
                         launch_save_file_dialog(name, std::move(out), SaveFileKind::Log);
                     }
@@ -8291,7 +8047,7 @@ void module::core::graphics::ui::c_ui::draw()
                     }
                     SetCursorScreenPos(ImVec2(x_folder, ib_y));
                     if (blaze_icon_btn("##hdr_settings_folder", ICON_FOLDER_OPEN, scale, false,
-                                       "Open Orion data folder"))
+                                       "Open Haze data folder"))
                     {
                         if (!Shared::workspace_folder.empty())
                         {
@@ -8512,7 +8268,7 @@ void module::core::graphics::ui::c_ui::draw()
                                             }
                                             else if (entry.kind == "system")
                                             {
-                                                tag = "ORION";
+                                                tag = "HAZE";
                                                 tag_col = kTextMuted;
                                             }
                                             const ImVec2 msz =
@@ -9034,7 +8790,7 @@ void module::core::graphics::ui::c_ui::draw()
                                             c_graphics::capturing_toggle_key.load(std::memory_order_acquire);
                                         row_text("Toggle keybind",
                                                  listening ? "Press any key to bind (Esc to cancel)"
-                                                           : "Primary key to show/hide Orion overlay",
+                                                           : "Primary key to show/hide Haze overlay",
                                                  ry);
                                         const std::string toggle_key_name =
                                             c_graphics::get_toggle_key_name(c_graphics::get_toggle_key());
@@ -9699,7 +9455,7 @@ void module::core::graphics::ui::c_ui::draw()
                                         ry += row_h;
                                         if (toggle_row(
                                                 "##si_progress_window", "Progress window",
-                                                "Show the floating ORION SAVE INSTANCE window with cancel button",
+                                                "Show the floating HAZE SAVE INSTANCE window with cancel button",
                                                 &si_cfg.showProgressWindow, ry, true))
                                             si_flush_save();
                                         y = top + card_h + 8.0f * scale;
@@ -9878,7 +9634,7 @@ void module::core::graphics::ui::c_ui::draw()
                             {
                                 // EMULATOR
                                 section_label("EMULATOR");
-                                const orion::emu_api::Api* emu_api = EmuBridge::Api();
+                                const haze::emu_api::Api* emu_api = EmuBridge::Api();
                                 if (emu_api)
                                 {
                                     static char emu_status[4096] = {};
@@ -9930,7 +9686,7 @@ void module::core::graphics::ui::c_ui::draw()
 
                                     for (uint32_t i = 0; i < emu_api->flag_count; ++i)
                                     {
-                                        const orion::emu_api::FlagInfo& flag = emu_api->flags[i];
+                                        const haze::emu_api::FlagInfo& flag = emu_api->flags[i];
                                         if (!flag.name)
                                             continue;
                                         PushID(flag.name);
@@ -9945,7 +9701,7 @@ void module::core::graphics::ui::c_ui::draw()
 
                                         const float ty = ry + (flag_h - GetFontSize()) * 0.5f;
                                         sdl->AddText(ImVec2(x + card_pad, ty), kTextPrimary, flag.name);
-                                        if (flag.effect == orion::emu_api::Effect::NextAttach)
+                                        if (flag.effect == haze::emu_api::Effect::NextAttach)
                                         {
                                             const float name_w = CalcTextSize(flag.name).x;
                                             sdl->AddText(
@@ -10228,18 +9984,18 @@ void module::core::graphics::ui::c_ui::draw()
                                 const float card_h = 232.0f * scale;
                                 card(card_h);
                                 const ImVec2 logo_c(x + 40.0f * scale, top + 42.0f * scale);
-                                if (c_ui::orion_mark_atlas)
+                                if (c_ui::haze_mark_atlas)
                                 {
                                     const float mw = 40.0f * scale;
-                                    const float mh = mw * static_cast<float>(orion_mark_height) /
-                                                     static_cast<float>(orion_mark_width);
-                                    sdl->AddImage(reinterpret_cast<ImTextureID>(c_ui::orion_mark_atlas),
+                                    const float mh = mw * static_cast<float>(haze_mark_height) /
+                                                     static_cast<float>(haze_mark_width);
+                                    sdl->AddImage(reinterpret_cast<ImTextureID>(c_ui::haze_mark_atlas),
                                                   ImVec2(logo_c.x - mw * 0.5f, logo_c.y - mh * 0.5f),
                                                   ImVec2(logo_c.x + mw * 0.5f, logo_c.y + mh * 0.5f));
                                 }
                                 else
                                 {
-                                    draw_solar_icon(sdl, ICON_ORION_MARK, logo_c, 38.0f * scale, kTextPrimary);
+                                    draw_solar_icon(sdl, ICON_HAZE_MARK, logo_c, 38.0f * scale, kTextPrimary);
                                 }
                                 sdl->AddText(ImVec2(x + 64.0f * scale, top + 22.0f * scale), kTextPrimary,
                                              ModuleInfo::ExecutorName);
@@ -10262,7 +10018,7 @@ void module::core::graphics::ui::c_ui::draw()
                                     ry += 32.0f * scale;
                                 }
                                 sdl->AddText(ImVec2(x + card_pad, top + card_h - 30.0f * scale), kTextSecondary,
-                                             "Built for the Roblox client by the Orion project.");
+                                             "Built for the Roblox client by the Haze project.");
                                 y = top + card_h + 8.0f * scale;
                             }
 
@@ -12850,7 +12606,7 @@ void module::core::graphics::ui::c_ui::draw()
             PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.031f, 0.031f, 0.031f, 0.99f));
             PushStyleColor(ImGuiCol_Border, ImVec4(0.20f, 0.20f, 0.23f, 1.0f));
             bool open = win.open;
-            const std::string window_title = "###orion_property_" + std::to_string(win.id);
+            const std::string window_title = "###haze_property_" + std::to_string(win.id);
             const bool visible =
                 Begin(window_title.c_str(), nullptr,
                       ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoDocking |
@@ -13196,7 +12952,7 @@ void module::core::graphics::ui::c_ui::draw()
             PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.043f, 0.043f, 0.051f, 0.99f));
             PushStyleColor(ImGuiCol_Border, ImVec4(0.20f, 0.20f, 0.23f, 1.0f));
             bool open = win.open;
-            const std::string window_title = "###orion_script_" + std::to_string(win.id);
+            const std::string window_title = "###haze_script_" + std::to_string(win.id);
             const bool visible =
                 Begin(window_title.c_str(), nullptr,
                       ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoDocking |

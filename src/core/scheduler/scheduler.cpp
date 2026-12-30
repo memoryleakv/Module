@@ -18,8 +18,10 @@
 #include "client/env/libs/websocket/websocket.hpp"
 #include "client/env/yielding/yielding.hpp"
 #include "core/autoexec/autoexec.hpp"
+#include "core/auth/license_guard.hpp"
 #include "core/diagnostics/health.hpp"
 #include "core/diagnostics/log.hpp"
+#include "core/emulator/emu_bridge.hpp"
 #include "core/execution/execution.hpp"
 #include "core/features/feature_gates.hpp"
 #include "core/globals.hpp"
@@ -44,6 +46,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
 #include <exception>
 #include <string>
@@ -334,12 +337,17 @@ static uintptr_t g_RequireScriptContext = 0;
 
 static int ScopedRequireDispatch(lua_State* L)
 {
-    const bool FromExecutor = L && L->userdata && L->userdata->Identity >= 8;
+    const bool FromExecutor =
+        L && ((L->userdata && L->userdata->Identity >= 8) ||
+              (Shared::ExploitThread && L->global == Shared::ExploitThread->global));
+    uintptr_t ScriptContext = g_RequireScriptContext;
+    if (FromExecutor && (!ScriptContext || !CheckMemory(ScriptContext)) && Shared::LastDataModel)
+        ScriptContext = task_scheduler::GetScriptContext(Shared::LastDataModel);
     BOOLEAN* Bypass = nullptr;
     BOOLEAN Previous = FALSE;
-    if (FromExecutor && g_RequireScriptContext && CheckMemory(g_RequireScriptContext))
+    if (FromExecutor && ScriptContext && CheckMemory(ScriptContext))
     {
-        Bypass = reinterpret_cast<BOOLEAN*>(g_RequireScriptContext + Offsets::ExtraSpace::RequireBypass);
+        Bypass = reinterpret_cast<BOOLEAN*>(ScriptContext + Offsets::ExtraSpace::RequireBypass);
         Previous = *Bypass;
         *Bypass = TRUE;
     }
@@ -358,12 +366,14 @@ static int ScopedRequireDispatch(lua_State* L)
     return g_OriginalRequireFunction ? g_OriginalRequireFunction(L) : 0;
 }
 
-static void InstallScopedRequire(lua_State* L)
+void task_scheduler::InstallScopedRequire(lua_State* L)
 {
     if (!L || !L->gt)
         return;
 
-    g_RequireScriptContext = task_scheduler::GetScriptContext(Shared::LastDataModel);
+    const uintptr_t sc = task_scheduler::GetScriptContext(Shared::LastDataModel);
+    if (sc)
+        g_RequireScriptContext = sc;
 
     const int Top = lua_gettop(L);
     lua_getglobal(L, "require");
@@ -372,7 +382,8 @@ static void InstallScopedRequire(lua_State* L)
         Closure* Require = clvalue(luaA_toobject(L, -1));
         if (Require && Require->isC && Require->c.f != ScopedRequireDispatch)
         {
-            g_OriginalRequireFunction = Require->c.f;
+            if (!g_OriginalRequireFunction)
+                g_OriginalRequireFunction = Require->c.f;
             Require->c.f = ScopedRequireDispatch;
         }
     }
@@ -415,6 +426,8 @@ static void InvokeExecutionCallback(const Execution::ResultCallback& Callback, c
 // scripts cost N frames before the last one even loaded.
 static void DrainExecutionQueue(lua_State* L)
 {
+    if (!LicenseGuard::ExecutionAnchor())
+        return;
     std::vector<std::string> PendingSource;
     std::vector<Shared::CompiledExecutionRequest> PendingBytecode;
     {
@@ -431,18 +444,10 @@ static void DrainExecutionQueue(lua_State* L)
 
     std::vector<std::pair<Execution::ResultCallback, Execution::Result>> Completions;
     Completions.reserve(PendingBytecode.size());
-    const auto drainStart = std::chrono::steady_clock::now();
-    constexpr auto kFrameBudget = std::chrono::milliseconds(8);
-    size_t executedBytecode = 0;
-    size_t nextBytecodeIdx = 0;
-    for (; nextBytecodeIdx < PendingBytecode.size(); ++nextBytecodeIdx)
+    for (auto& Request : PendingBytecode)
     {
-        auto& Request = PendingBytecode[nextBytecodeIdx];
         if (Request.Bytecode.empty())
             continue;
-        if (executedBytecode > 0 && ((executedBytecode & 3) == 0 || Request.Bytecode.size() > 4096) &&
-            (std::chrono::steady_clock::now() - drainStart) >= kFrameBudget)
-            break;
         if (!Request.Callback)
         {
             Execution::ExecuteBytecode(L, Request.Bytecode, Request.Compile);
@@ -452,43 +457,11 @@ static void DrainExecutionQueue(lua_State* L)
             Execution::Result Result = Execution::ExecuteBytecodeDetailed(L, Request.Bytecode, Request.Compile);
             Completions.emplace_back(std::move(Request.Callback), std::move(Result));
         }
-        ++executedBytecode;
     }
-    size_t nextSourceIdx = 0;
-    for (; nextSourceIdx < PendingSource.size(); ++nextSourceIdx)
+    for (std::string& Script : PendingSource)
     {
-        std::string& Script = PendingSource[nextSourceIdx];
-        if (Script.empty())
-            continue;
-        if (executedBytecode > 0 && ((executedBytecode & 3) == 0 || Script.size() > 4096) &&
-            (std::chrono::steady_clock::now() - drainStart) >= kFrameBudget)
-            break;
-        Execution::ExecuteScript(L, std::move(Script));
-        ++executedBytecode;
-    }
-    if (nextBytecodeIdx < PendingBytecode.size() || nextSourceIdx < PendingSource.size())
-    {
-        std::lock_guard<std::mutex> lock(Shared::ExecutionRequestsMutex);
-        if (nextBytecodeIdx < PendingBytecode.size())
-        {
-            std::vector<Shared::CompiledExecutionRequest> Remaining;
-            Remaining.reserve((PendingBytecode.size() - nextBytecodeIdx) + Shared::CompiledExecutionRequests.size());
-            for (size_t i = nextBytecodeIdx; i < PendingBytecode.size(); ++i)
-                Remaining.push_back(std::move(PendingBytecode[i]));
-            for (auto& queued : Shared::CompiledExecutionRequests)
-                Remaining.push_back(std::move(queued));
-            Shared::CompiledExecutionRequests.swap(Remaining);
-        }
-        if (nextSourceIdx < PendingSource.size())
-        {
-            std::vector<std::string> Remaining;
-            Remaining.reserve((PendingSource.size() - nextSourceIdx) + Shared::ExecutionRequests.size());
-            for (size_t i = nextSourceIdx; i < PendingSource.size(); ++i)
-                Remaining.push_back(std::move(PendingSource[i]));
-            for (auto& queued : Shared::ExecutionRequests)
-                Remaining.push_back(std::move(queued));
-            Shared::ExecutionRequests.swap(Remaining);
-        }
+        if (!Script.empty())
+            Execution::ExecuteScript(L, std::move(Script));
     }
     for (auto& Completion : Completions)
         InvokeExecutionCallback(Completion.first, Completion.second);
@@ -521,23 +494,6 @@ int ScriptsHandler(lua_State* L)
     return 0;
 }
 
-static bool InstallJobVtableSafely()
-{
-    __try
-    {
-        if (!Shared::LastWaitingHybridScriptsJob || !Shared::HybridJobVtable ||
-            !CheckMemory(Shared::LastWaitingHybridScriptsJob))
-            return false;
-        *reinterpret_cast<uintptr_t**>(Shared::LastWaitingHybridScriptsJob) =
-            static_cast<uintptr_t*>(Shared::HybridJobVtable);
-        return true;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        return false;
-    }
-}
-
 static void RestoreJobVtableSafely()
 {
     __try
@@ -556,13 +512,75 @@ static void RestoreJobVtableSafely()
 
 static std::mutex g_StepHookMutex;
 static int g_InitExceptionCount = 0;
-constexpr int kMaxInitExceptions = 3;
+constexpr int kMaxInitExceptions = 20;
 
 static std::atomic<uint64_t> g_LastStepTickMs{0};
+static std::atomic<uint64_t> g_StepCount{0};
 static std::atomic<DWORD> g_StepThreadId{0};
 static std::atomic<const char*> g_StepPhase{"idle"};
 static std::atomic<bool> g_InStepHook{false};
 static std::atomic<bool> g_WatchdogStarted{false};
+
+static bool ResolvePeModuleSpan(uintptr_t probeAddr, uintptr_t& outStart, uintptr_t& outEnd, uintptr_t* outCodeEnd)
+{
+    if (!probeAddr)
+        return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(probeAddr), &mbi, sizeof(mbi)) || !mbi.AllocationBase)
+        return false;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+    uintptr_t end = 0;
+    uintptr_t codeEnd = 0;
+    __try
+    {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE)
+        {
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE)
+            {
+                end = base + nt->OptionalHeader.SizeOfImage;
+                codeEnd = base + nt->OptionalHeader.BaseOfCode + nt->OptionalHeader.SizeOfCode;
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+    if (!end)
+        return false;
+    outStart = base;
+    outEnd = end;
+    if (outCodeEnd)
+        *outCodeEnd = codeEnd;
+    return true;
+}
+
+static bool GetEmuModuleRange(uintptr_t& outStart, uintptr_t& outEnd)
+{
+    static std::atomic<uintptr_t> s_emuStart{0};
+    static std::atomic<uintptr_t> s_emuEnd{0};
+    uintptr_t s = s_emuStart.load(std::memory_order_acquire);
+    uintptr_t e = s_emuEnd.load(std::memory_order_acquire);
+    if (s && e)
+    {
+        outStart = s;
+        outEnd = e;
+        return true;
+    }
+    const void* api = EmuBridge::Api();
+    if (!api)
+        return false;
+    if (ResolvePeModuleSpan(reinterpret_cast<uintptr_t>(api), s, e, nullptr))
+    {
+        s_emuStart.store(s, std::memory_order_release);
+        s_emuEnd.store(e, std::memory_order_release);
+        outStart = s;
+        outEnd = e;
+        return true;
+    }
+    return false;
+}
 
 static void DescribeAddress(uintptr_t addr, char* out, size_t outSize)
 {
@@ -577,6 +595,13 @@ static void DescribeAddress(uintptr_t addr, char* out, size_t outSize)
         base = base ? base + 1 : path;
         snprintf(out, outSize, "%s+0x%llX", base,
                  static_cast<unsigned long long>(addr - reinterpret_cast<uintptr_t>(mod)));
+        return;
+    }
+    uintptr_t emuStart = 0;
+    uintptr_t emuEnd = 0;
+    if (GetEmuModuleRange(emuStart, emuEnd) && addr >= emuStart && addr < emuEnd)
+    {
+        snprintf(out, outSize, "emu+0x%llX", static_cast<unsigned long long>(addr - emuStart));
         return;
     }
     MEMORY_BASIC_INFORMATION mbi{};
@@ -600,7 +625,7 @@ static bool TryDumpLuaStateStack(uintptr_t cand, char* out, size_t outSize)
             return false;
         if (!L->global || !CheckMemory(reinterpret_cast<uintptr_t>(L->global)))
             return false;
-        if (!L->base_ci || !L->ci || L->ci < L->base_ci || (L->ci - L->base_ci) > 512)
+        if (!L->base_ci || !L->ci || L->ci < L->base_ci || (L->ci - L->base_ci) > 8192)
             return false;
         if (!CheckMemory(reinterpret_cast<uintptr_t>(L->ci)))
             return false;
@@ -608,7 +633,7 @@ static bool TryDumpLuaStateStack(uintptr_t cand, char* out, size_t outSize)
         size_t pos = 0;
         pos += static_cast<size_t>(snprintf(out + pos, outSize - pos, "L=%p depth=%td [", L, L->ci - L->base_ci));
         int frames = 0;
-        for (CallInfo* ci = L->ci; ci >= L->base_ci && frames < 12 && pos + 64 < outSize; --ci, ++frames)
+        for (CallInfo* ci = L->ci; ci >= L->base_ci && frames < 16 && pos + 64 < outSize; --ci, ++frames)
         {
             if (!CheckMemory(reinterpret_cast<uintptr_t>(ci)) || !ci->func ||
                 !CheckMemory(reinterpret_cast<uintptr_t>(ci->func)))
@@ -697,7 +722,7 @@ static bool DumpLuaStackFromContext(const CONTEXT& ctx, char* out, size_t outSiz
     if (ctx.Rsp > 0x10000)
     {
         const uintptr_t* sp = reinterpret_cast<const uintptr_t*>(ctx.Rsp);
-        for (int s = 0; s < 64; ++s)
+        for (int s = 0; s < 512; ++s)
         {
             uintptr_t val = 0;
             __try
@@ -718,6 +743,43 @@ static bool DumpLuaStackFromContext(const CONTEXT& ctx, char* out, size_t outSiz
     return false;
 }
 
+static FILE* OpenHangReportFile()
+{
+    wchar_t base[MAX_PATH]{};
+    wchar_t folder[MAX_PATH]{};
+    wchar_t path[MAX_PATH]{};
+    if (ExpandEnvironmentStringsW(L"%LOCALAPPDATA%\\Haze", base, MAX_PATH))
+        CreateDirectoryW(base, nullptr);
+    if (!ExpandEnvironmentStringsW(L"%LOCALAPPDATA%\\Haze\\Crashlogs", folder, MAX_PATH))
+        return nullptr;
+    CreateDirectoryW(folder, nullptr);
+    swprintf_s(path, L"%s\\Hang_%lu.txt", folder, GetCurrentProcessId());
+
+    FILE* file = nullptr;
+    if (_wfopen_s(&file, path, L"a") != 0)
+        return nullptr;
+    return file;
+}
+
+static uintptr_t GetHybridJobPtrForWatchdog(uintptr_t dm)
+{
+    return dm ? task_scheduler::GetJobByTypeName("WaitingHybridScriptsJob", dm) : 0;
+}
+
+static uintptr_t SafeReadJobVptr(uintptr_t job)
+{
+    if (!job || !CheckMemory(job))
+        return 0;
+    __try
+    {
+        return *reinterpret_cast<const uintptr_t*>(job);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return 0;
+    }
+}
+
 static void StartHangWatchdogOnce()
 {
     if (g_WatchdogStarted.exchange(true))
@@ -731,16 +793,13 @@ static void StartHangWatchdogOnce()
                 wchar_t appdata[MAX_PATH]{};
                 const DWORD len = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
                 if (len > 0 && len < MAX_PATH)
-                    swprintf_s(watchdogMarker, L"%s\\Orion\\watchdog.on", appdata);
+                    swprintf_s(watchdogMarker, L"%s\\Haze\\watchdog.on", appdata);
             }
             bool reported = false;
             while (true)
             {
                 Sleep(1000);
-                // Stack-sampling every process thread is diagnostic-only and can
-                // stall a big game while it loads; require an explicit marker.
-                if (watchdogMarker[0] == L'\0' || GetFileAttributesW(watchdogMarker) == INVALID_FILE_ATTRIBUTES ||
-                    !FeatureGates::Logs() || !Shared::IsInitializedOnGame || Shared::JobStepLocked)
+                if (!Shared::IsInitializedOnGame || Shared::JobStepLocked)
                 {
                     reported = false;
                     continue;
@@ -753,7 +812,10 @@ static void StartHangWatchdogOnce()
                     continue;
                 }
                 const uint64_t stalledMs = now - last;
-                if (stalledMs < 3000)
+                const bool markerEnabled = watchdogMarker[0] != L'\0' &&
+                                           GetFileAttributesW(watchdogMarker) != INVALID_FILE_ATTRIBUTES &&
+                                           FeatureGates::Logs();
+                if (stalledMs < (markerEnabled ? 3000ULL : 4500ULL))
                 {
                     reported = false;
                     continue;
@@ -800,53 +862,114 @@ static void StartHangWatchdogOnce()
                     }
                 }
 
+                const uintptr_t curJob = GetHybridJobPtrForWatchdog(Shared::LastDataModel);
+                const uintptr_t curVptr = SafeReadJobVptr(Shared::LastWaitingHybridScriptsJob);
+                const uint64_t steps = g_StepCount.load(std::memory_order_acquire);
+
+                FILE* hangFile = OpenHangReportFile();
+                if (hangFile)
+                {
+                    SYSTEMTIME st{};
+                    GetLocalTime(&st);
+                    fprintf(hangFile,
+                            "[%04u-%02u-%02u %02u:%02u:%02u] HANG DETECTED (%llums): phase=%s inStepHook=%d steps=%llu "
+                            "tid=%lu rip1=0x%llX (%s) rip2=0x%llX (%s) %s rsp=0x%llX job=0x%llX curJob=0x%llX "
+                            "curVptr=0x%llX expVptr=0x%llX\n",
+                            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                            static_cast<unsigned long long>(stalledMs), phase ? phase : "null", inHook ? 1 : 0,
+                            static_cast<unsigned long long>(steps), static_cast<unsigned long>(tid),
+                            static_cast<unsigned long long>(rip), ripDesc, static_cast<unsigned long long>(rip2),
+                            rip2Desc, (rip != 0 && rip == rip2) ? "[STUCK/BLOCKED]" : "[SPINNING]",
+                            static_cast<unsigned long long>(rsp),
+                            static_cast<unsigned long long>(Shared::LastWaitingHybridScriptsJob),
+                            static_cast<unsigned long long>(curJob), static_cast<unsigned long long>(curVptr),
+                            reinterpret_cast<unsigned long long>(Shared::HybridJobVtable));
+                }
+
                 LOGF("Watchdog",
-                     "HANG DETECTED (%llums): phase=%s inStepHook=%d tid=%lu rip1=0x%llX (%s) rip2=0x%llX (%s) %s "
-                     "rsp=0x%llX",
+                     "HANG DETECTED (%llums): phase=%s inStepHook=%d steps=%llu tid=%lu rip1=0x%llX (%s) rip2=0x%llX "
+                     "(%s) %s rsp=0x%llX job=0x%llX curJob=0x%llX",
                      static_cast<unsigned long long>(stalledMs), phase ? phase : "null", inHook ? 1 : 0,
-                     static_cast<unsigned long>(tid), static_cast<unsigned long long>(rip), ripDesc,
-                     static_cast<unsigned long long>(rip2), rip2Desc,
+                     static_cast<unsigned long long>(steps), static_cast<unsigned long>(tid),
+                     static_cast<unsigned long long>(rip), ripDesc, static_cast<unsigned long long>(rip2), rip2Desc,
                      (rip != 0 && rip == rip2) ? "[STUCK/BLOCKED]" : "[SPINNING]",
-                     static_cast<unsigned long long>(rsp));
+                     static_cast<unsigned long long>(rsp),
+                     static_cast<unsigned long long>(Shared::LastWaitingHybridScriptsJob),
+                     static_cast<unsigned long long>(curJob));
 
                 // Dump any thread in this process that is spinning outside ntdll/win32u
-                // OR has a return address inside Module.dll on its stack.
+                // OR has a return address inside Module.dll / active client code on its stack.
+                uintptr_t selfStart = 0;
+                uintptr_t selfEnd = 0;
                 HMODULE selfMod = nullptr;
                 GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                    reinterpret_cast<LPCSTR>(&DescribeAddress), &selfMod);
-                uintptr_t selfStart = reinterpret_cast<uintptr_t>(selfMod);
-                if (!selfStart)
+                const uintptr_t selfProbe =
+                    selfMod ? reinterpret_cast<uintptr_t>(selfMod) : reinterpret_cast<uintptr_t>(&DescribeAddress);
+                if (!ResolvePeModuleSpan(selfProbe, selfStart, selfEnd, nullptr) && selfProbe)
                 {
                     MEMORY_BASIC_INFORMATION mbi{};
-                    if (VirtualQuery(reinterpret_cast<const void*>(&DescribeAddress), &mbi, sizeof(mbi)) &&
+                    if (VirtualQuery(reinterpret_cast<LPCVOID>(selfProbe), &mbi, sizeof(mbi)) == sizeof(mbi) &&
                         mbi.AllocationBase)
                     {
-                        selfStart = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
-                    }
-                }
-                uintptr_t selfEnd = 0;
-                if (selfStart)
-                {
-                    __try
-                    {
-                        auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(selfStart);
-                        if (dos->e_magic == IMAGE_DOS_SIGNATURE)
+                        void* allocBase = mbi.AllocationBase;
+                        uintptr_t cursor = reinterpret_cast<uintptr_t>(allocBase);
+                        uintptr_t maxEnd = cursor;
+                        while (VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &mbi, sizeof(mbi)) == sizeof(mbi) &&
+                               mbi.AllocationBase == allocBase && mbi.RegionSize > 0)
                         {
-                            auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(selfStart + dos->e_lfanew);
-                            if (nt->Signature == IMAGE_NT_SIGNATURE)
-                                selfEnd = selfStart + nt->OptionalHeader.SizeOfImage;
+                            const uintptr_t regEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+                            if (regEnd <= cursor)
+                                break;
+                            maxEnd = regEnd;
+                            cursor = regEnd;
                         }
+                        selfStart = reinterpret_cast<uintptr_t>(allocBase);
+                        selfEnd = (maxEnd > selfStart) ? maxEnd : (selfStart + 0x600000);
                     }
-                    __except (EXCEPTION_EXECUTE_HANDLER)
+                    else
                     {
+                        selfStart = selfProbe;
+                        selfEnd = selfProbe + 0x600000;
                     }
-                    if (!selfEnd)
-                        selfEnd = selfStart + 0x600000;
                 }
 
                 const DWORD myPid = GetCurrentProcessId();
                 const DWORD myTid = GetCurrentThreadId();
+                struct ModRange
+                {
+                    const char* label;
+                    uintptr_t start;
+                    uintptr_t end;
+                    uintptr_t codeEnd;
+                };
+                auto getModRange = [](const wchar_t* name, const char* label) -> ModRange
+                {
+                    HMODULE mod = name ? GetModuleHandleW(name) : GetModuleHandleW(nullptr);
+                    if (!mod)
+                        return {label, 0, 0, 0};
+                    uintptr_t start = 0;
+                    uintptr_t end = 0;
+                    uintptr_t codeEnd = 0;
+                    ResolvePeModuleSpan(reinterpret_cast<uintptr_t>(mod), start, end, &codeEnd);
+                    return {label, start, end, codeEnd};
+                };
+                const ModRange rbxRange = getModRange(nullptr, "rbx");
+                uintptr_t emuStart = 0;
+                uintptr_t emuEnd = 0;
+                GetEmuModuleRange(emuStart, emuEnd);
+                const ModRange extraRanges[] = {
+                    {"emu", emuStart, emuEnd, emuEnd},
+                    getModRange(L"KERNELBASE.dll", "kb"),
+                    getModRange(L"VCRUNTIME140.dll", "vcrt"),
+                    getModRange(L"ucrtbase.dll", "ucrt"),
+                    getModRange(L"d3d11.dll", "d3d11"),
+                    getModRange(L"dxgi.dll", "dxgi"),
+                    getModRange(L"user32.dll", "user32"),
+                    getModRange(L"winhttp.dll", "winhttp"),
+                };
+                int loggedThreads = 0;
                 HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
                 if (snap != INVALID_HANDLE_VALUE)
                 {
@@ -862,6 +985,7 @@ static void StartHangWatchdogOnce()
                             continue;
                         if (SuspendThread(hT) != static_cast<DWORD>(-1))
                         {
+                            bool threadSuspended = true;
                             CONTEXT tctx{};
                             tctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
                             if (GetThreadContext(hT, &tctx))
@@ -872,10 +996,18 @@ static void StartHangWatchdogOnce()
 
                                 char modHits[256]{};
                                 size_t hitPos = 0;
-                                if (selfStart && selfEnd && tctx.Rsp > 0x10000)
+                                char dllHits[256]{};
+                                size_t dllPos = 0;
+                                char rbxHits[256]{};
+                                size_t rbxPos = 0;
+                                uintptr_t rbxSampleAddrs[4]{};
+                                int rbxSampleCount = 0;
+                                int nonIdleHits = 0;
+                                int rbxCodeHits = 0;
+                                if (tctx.Rsp > 0x10000)
                                 {
                                     const uintptr_t* sp = reinterpret_cast<const uintptr_t*>(tctx.Rsp);
-                                    for (int s = 0; s < 512 && hitPos + 24 < sizeof(modHits); ++s)
+                                    for (int s = 0; s < 1024; ++s)
                                     {
                                         uintptr_t val = 0;
                                         __try
@@ -886,11 +1018,44 @@ static void StartHangWatchdogOnce()
                                         {
                                             break;
                                         }
-                                        if (val >= selfStart && val < selfEnd)
+                                        if (selfStart && selfEnd && val >= selfStart && val < selfEnd)
                                         {
-                                            hitPos += static_cast<size_t>(
-                                                snprintf(modHits + hitPos, sizeof(modHits) - hitPos, "+0x%llX ",
-                                                         static_cast<unsigned long long>(val - selfStart)));
+                                            if (hitPos + 24 < sizeof(modHits))
+                                            {
+                                                hitPos += static_cast<size_t>(
+                                                    snprintf(modHits + hitPos, sizeof(modHits) - hitPos, "+0x%llX ",
+                                                             static_cast<unsigned long long>(val - selfStart)));
+                                            }
+                                            ++nonIdleHits;
+                                            continue;
+                                        }
+                                        if (rbxRange.start && rbxRange.codeEnd && val >= rbxRange.start + 0x1000 &&
+                                            val < rbxRange.codeEnd)
+                                        {
+                                            if (rbxSampleCount < 4)
+                                                rbxSampleAddrs[rbxSampleCount++] = val;
+                                            ++rbxCodeHits;
+                                            if (rbxPos + 20 < sizeof(rbxHits))
+                                            {
+                                                rbxPos += static_cast<size_t>(
+                                                    snprintf(rbxHits + rbxPos, sizeof(rbxHits) - rbxPos, "+0x%llX ",
+                                                             static_cast<unsigned long long>(val - rbxRange.start)));
+                                            }
+                                            continue;
+                                        }
+                                        for (const auto& r : extraRanges)
+                                        {
+                                            if (r.start && r.end && val >= r.start && val < r.end)
+                                            {
+                                                ++nonIdleHits;
+                                                if (dllPos + 32 < sizeof(dllHits))
+                                                {
+                                                    dllPos += static_cast<size_t>(snprintf(
+                                                        dllHits + dllPos, sizeof(dllHits) - dllPos, "%s+0x%llX ",
+                                                        r.label, static_cast<unsigned long long>(val - r.start)));
+                                                }
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -898,13 +1063,58 @@ static void StartHangWatchdogOnce()
                                 const bool inSystemWait = strstr(tDesc, "ntdll.dll") != nullptr ||
                                                           strstr(tDesc, "win32u.dll") != nullptr ||
                                                           strstr(tDesc, "KERNELBASE.dll") != nullptr;
-                                if (!inSystemWait || hitPos > 0)
+                                const bool isGetMessage = strstr(tDesc, "win32u.dll+0x1364") != nullptr;
+                                const bool interestingWait =
+                                    inSystemWait && (hitPos > 0 || nonIdleHits > 0 || te.th32ThreadID == tid ||
+                                                     (!isGetMessage && rbxCodeHits >= 2));
+                                const bool isIdleWorkerPark =
+                                    strstr(tDesc, "ntdll.dll+0x16A064") != nullptr && rbxSampleCount > 0 &&
+                                    rbxRange.start && rbxSampleAddrs[0] == rbxRange.start + 0x4FA703B && hitPos == 0 &&
+                                    dllPos == 0 && te.th32ThreadID != tid;
+                                if ((!inSystemWait || interestingWait) && loggedThreads < 24)
                                 {
-                                    if (!inSystemWait)
+                                    ++loggedThreads;
+                                    const bool hasActiveRbx = !isGetMessage && rbxCodeHits >= 2 && !isIdleWorkerPark;
+                                    if (!inSystemWait || hitPos > 0 || te.th32ThreadID == tid || hasActiveRbx)
                                     {
                                         char luaStack1[1024]{};
                                         DumpLuaStackFromContext(tctx, luaStack1, sizeof(luaStack1));
+                                        char codeDump[512]{};
+                                        if ((!inSystemWait || hasActiveRbx) && rbxSampleCount > 0 && rbxRange.start)
+                                        {
+                                            size_t cpos = 0;
+                                            for (int k = 0; k < rbxSampleCount && cpos + 64 < sizeof(codeDump); ++k)
+                                            {
+                                                const uintptr_t site = rbxSampleAddrs[k];
+                                                uint8_t bytes[24]{};
+                                                bool copied = false;
+                                                __try
+                                                {
+                                                    memcpy(bytes, reinterpret_cast<const void*>(site - 16),
+                                                           sizeof(bytes));
+                                                    copied = true;
+                                                }
+                                                __except (EXCEPTION_EXECUTE_HANDLER)
+                                                {
+                                                }
+                                                if (!copied)
+                                                    continue;
+                                                cpos += static_cast<size_t>(snprintf(
+                                                    codeDump + cpos, sizeof(codeDump) - cpos, " +0x%llX=",
+                                                    static_cast<unsigned long long>(site - rbxRange.start)));
+                                                for (size_t b = 0; b < sizeof(bytes) && cpos + 3 < sizeof(codeDump); ++b)
+                                                {
+                                                    cpos += static_cast<size_t>(snprintf(
+                                                        codeDump + cpos, sizeof(codeDump) - cpos, "%02X", bytes[b]));
+                                                }
+                                            }
+                                        }
+                                        const uintptr_t rcxVal = static_cast<uintptr_t>(tctx.Rcx);
+                                        const uintptr_t rdxVal = static_cast<uintptr_t>(tctx.Rdx);
+                                        const uintptr_t rbxVal = static_cast<uintptr_t>(tctx.Rbx);
+                                        const uintptr_t rspVal = static_cast<uintptr_t>(tctx.Rsp);
                                         ResumeThread(hT);
+                                        threadSuspended = false;
                                         Sleep(50);
                                         uintptr_t tRip2 = tRip;
                                         char tDesc2[128]{};
@@ -925,33 +1135,87 @@ static void StartHangWatchdogOnce()
                                         }
                                         if (gotSecond)
                                         {
-                                            LOGF("Watchdog", "  Thread tid=%lu rip1=%s rip2=%s [%s] moduleStack=[%s]",
+                                            LOGF("Watchdog",
+                                                 "  Thread tid=%lu rip1=%s rip2=%s [%s] mod=[%s] dll=[%s] rbx=[%s]",
                                                  static_cast<unsigned long>(te.th32ThreadID), tDesc, tDesc2,
-                                                 (tRip == tRip2) ? "STUCK/BLOCKED" : "SPINNING", modHits);
+                                                 (tRip == tRip2) ? "STUCK/BLOCKED" : "SPINNING", modHits, dllHits,
+                                                 rbxHits);
+                                            if (hangFile)
+                                            {
+                                                fprintf(hangFile,
+                                                        "  Thread tid=%lu rip1=%s rip2=%s [%s] mod=[%s] dll=[%s] "
+                                                        "rbx=[%s]\n",
+                                                        static_cast<unsigned long>(te.th32ThreadID), tDesc, tDesc2,
+                                                        (tRip == tRip2) ? "STUCK/BLOCKED" : "SPINNING", modHits, dllHits,
+                                                        rbxHits);
+                                            }
+                                        }
+                                        if (codeDump[0])
+                                        {
+                                            LOGF("Watchdog",
+                                                 "  Code tid=%lu rcx=0x%llX rdx=0x%llX rbx=0x%llX rsp=0x%llX%s",
+                                                 static_cast<unsigned long>(te.th32ThreadID),
+                                                 static_cast<unsigned long long>(rcxVal),
+                                                 static_cast<unsigned long long>(rdxVal),
+                                                 static_cast<unsigned long long>(rbxVal),
+                                                 static_cast<unsigned long long>(rspVal), codeDump);
+                                            if (hangFile)
+                                            {
+                                                fprintf(hangFile,
+                                                        "  Code tid=%lu rcx=0x%llX rdx=0x%llX rbx=0x%llX rsp=0x%llX%s\n",
+                                                        static_cast<unsigned long>(te.th32ThreadID),
+                                                        static_cast<unsigned long long>(rcxVal),
+                                                        static_cast<unsigned long long>(rdxVal),
+                                                        static_cast<unsigned long long>(rbxVal),
+                                                        static_cast<unsigned long long>(rspVal), codeDump);
+                                            }
                                         }
                                         if (luaStack1[0])
                                         {
                                             LOGF("Watchdog", "  %s tid=%lu", luaStack1,
                                                  static_cast<unsigned long>(te.th32ThreadID));
+                                            if (hangFile)
+                                            {
+                                                fprintf(hangFile, "  %s tid=%lu\n", luaStack1,
+                                                        static_cast<unsigned long>(te.th32ThreadID));
+                                            }
                                         }
                                         if (luaStack2[0])
                                         {
                                             LOGF("Watchdog", "  %s tid=%lu", luaStack2,
                                                  static_cast<unsigned long>(te.th32ThreadID));
+                                            if (hangFile)
+                                            {
+                                                fprintf(hangFile, "  %s tid=%lu\n", luaStack2,
+                                                        static_cast<unsigned long>(te.th32ThreadID));
+                                            }
                                         }
                                     }
                                     else
                                     {
-                                        LOGF("Watchdog", "  Thread tid=%lu rip=%s moduleStack=[%s]",
-                                             static_cast<unsigned long>(te.th32ThreadID), tDesc, modHits);
+                                        LOGF("Watchdog", "  Thread tid=%lu rip=%s mod=[%s] dll=[%s] rbx=[%s]",
+                                             static_cast<unsigned long>(te.th32ThreadID), tDesc, modHits, dllHits,
+                                             rbxHits);
+                                        if (hangFile)
+                                        {
+                                            fprintf(hangFile, "  Thread tid=%lu rip=%s mod=[%s] dll=[%s] rbx=[%s]\n",
+                                                    static_cast<unsigned long>(te.th32ThreadID), tDesc, modHits, dllHits,
+                                                    rbxHits);
+                                        }
                                     }
                                 }
                             }
-                            ResumeThread(hT);
+                            if (threadSuspended)
+                                ResumeThread(hT);
                         }
                         CloseHandle(hT);
                     }
                     CloseHandle(snap);
+                }
+                if (hangFile)
+                {
+                    fprintf(hangFile, "----------------------------------------\n");
+                    fclose(hangFile);
                 }
             }
         })
@@ -960,6 +1224,36 @@ static void StartHangWatchdogOnce()
 
 static std::mutex g_ArmedTpMutex;
 static std::vector<std::string> g_ArmedTpScripts;
+
+static void ResetLibrariesOnGameLeave()
+{
+    RestoreJobVtableSafely();
+
+    Websocket::teardown();
+    Drawing::ResetLibraryState();
+    Luaui::ResetLibraryState(nullptr);
+    Closures::ResetLibraryState(false);
+    Signals::ResetLibraryState(false);
+    Reflection::ResetLibraryState();
+    Script::ResetLibraryState();
+    LuaStateProxy::ResetLibraryState(false);
+    Actor::ResetLibraryState(false);
+    Miscellaneous::ResetLibraryState();
+    Oth::ResetLibrary();
+    Execution::ResetPerfState();
+    Hooks::ResetHookState();
+}
+
+static void ResetLibrariesSafely()
+{
+    __try
+    {
+        ResetLibrariesOnGameLeave();
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+}
 
 void Reset(const char* Reason = "unknown")
 {
@@ -974,6 +1268,7 @@ void Reset(const char* Reason = "unknown")
     Shared::JobStepLocked = true;
     Shared::IsInitializedOnGame = false;
     Shared::AnyUserScriptRequested.store(false, std::memory_order_release);
+    Shared::HasLoweredIdentityThread.store(false, std::memory_order_release);
     g_InitExceptionCount = 0;
     Shared::StateGeneration.fetch_add(1);
     g_LastUserScriptActivityMs.store(0, std::memory_order_release);
@@ -981,38 +1276,13 @@ void Reset(const char* Reason = "unknown")
 
     std::lock_guard<std::mutex> stepLock(g_StepHookMutex);
 
-    RestoreJobVtableSafely();
+    ResetLibrariesSafely();
 
-    // A DataModel change can tear down the old Luau state before we observe it
-    // here. Never call lua_unref() (or anything else that dereferences the old
-    // lua_State*) during reset: drop the C++ side state and let the dying
-    // registry release its own references. Clearing these pointers first makes
-    // every ResetLibraryState() take its no-Lua release path.
     Shared::ExploitThread = nullptr;
     Shared::RobloxState = nullptr;
-    // These belong to the old DataModel's Luau global state. Clearing them
-    // prevents a later lua_unref() from interpreting a stale registry index in
-    // the new state (which faults at luaO_nilobject with 0xC0000005).
     Shared::RobloxPcallRef = LUA_NOREF;
-    Shared::RobloxPcallGlobal = nullptr;
-    Shared::LastWaitingHybridScriptsJob = 0;
     Shared::ScriptContext = 0;
-    Shared::HiddenGuiPtr.store(0, std::memory_order_release);
     g_RequireScriptContext = 0;
-
-    Websocket::teardown();
-    Drawing::ResetLibraryState();
-    Script::ResetLibraryState();
-    Luaui::ResetLibraryState(nullptr);
-    Closures::ResetLibraryState();
-    Signals::ResetLibraryState();
-    Reflection::ResetLibraryState();
-    LuaStateProxy::ResetLibraryState();
-    Actor::ResetLibraryState();
-    Miscellaneous::ResetLibraryState();
-    Oth::ResetLibrary();
-    Execution::ResetPerfState();
-    Hooks::ResetHookState();
 
     {
         std::lock_guard<std::mutex> lock(Shared::YieldQueueMutex);
@@ -1039,27 +1309,16 @@ void Reset(const char* Reason = "unknown")
             InvokeExecutionCallback(Callback, Cancelled);
     }
     {
-        std::vector<std::string> unrun;
-        {
-            std::lock_guard<std::mutex> lock(g_ArmedTpMutex);
-            unrun.swap(g_ArmedTpScripts);
-        }
-        if (!unrun.empty())
-        {
-            std::lock_guard<std::mutex> tpLock(Shared::TeleportQueueMutex);
-            Shared::TeleportQueue.insert(Shared::TeleportQueue.begin(), std::make_move_iterator(unrun.begin()),
-                                         std::make_move_iterator(unrun.end()));
-        }
+        std::lock_guard<std::mutex> lock(g_ArmedTpMutex);
+        g_ArmedTpScripts.clear();
     }
     {
         std::unique_lock<std::shared_mutex> lock(Shared::ExecutorClosuresMutex);
         Shared::ExecutorClosures.clear();
     }
+    Shared::HiddenGuiPtr.store(0, std::memory_order_release);
     Raknet::ResetHook(false);
     Net::ResetLibraryState(nullptr);
-
-    // ImGui belongs to the render thread; this runs on the game thread.
-    module::core::graphics::ui::c_ui::queue_toast("Teleport Handler", "Cleanup done");
 }
 
 static int RunArmedTeleportScripts(lua_State*)
@@ -1100,19 +1359,18 @@ static void DispatchTeleportQueue()
 
     if (Shared::ExploitThread)
     {
-        std::string dispatchGlobal = XORSTR("__orion_dispatch_tp");
+        std::string dispatchGlobal = XORSTR("__haze_dispatch_tp");
         lua_pushcclosure(Shared::ExploitThread, RunArmedTeleportScripts, dispatchGlobal.c_str(), 0);
         lua_setglobal(Shared::ExploitThread, dispatchGlobal.c_str());
     }
 
     LOGF("TaskScheduler", "Arming %zu queued teleport script(s) for post-load dispatch", pendingTeleportScripts.size());
-    task_scheduler::RequestExecution(XORSTR("local t0 = os.clock()\n"
-                                            "while not game:IsLoaded() and (os.clock() - t0) < 15 do task.wait() end\n"
+    task_scheduler::RequestExecution(XORSTR("if not game:IsLoaded() then game.Loaded:Wait() end\n"
                                             "local p = game:GetService('Players')\n"
-                                            "local t1 = os.clock()\n"
-                                            "while not p.LocalPlayer and (os.clock() - t1) < 15 do task.wait() end\n"
+                                            "local t0 = os.clock()\n"
+                                            "while not p.LocalPlayer and (os.clock() - t0) < 10 do task.wait() end\n"
                                             "task.wait(0.25)\n"
-                                            "if __orion_dispatch_tp then __orion_dispatch_tp() end"));
+                                            "if __haze_dispatch_tp then __haze_dispatch_tp() end"));
 }
 
 static void RefreshInstanceSessionInfo(lua_State* L, uint64_t* outPlaceId)
@@ -1137,7 +1395,7 @@ static void RefreshInstanceSessionInfo(lua_State* L, uint64_t* outPlaceId)
                     lua_getfield(S, 1, lua_tostring(S, 2));
                     return 1;
                 },
-                "__orion_session_get");
+                "__haze_session_get");
             lua_pushvalue(L, objIdx);
             lua_pushstring(L, name);
             if (lua_pcall(L, 2, 1, 0) != LUA_OK)
@@ -1256,7 +1514,6 @@ static bool InitializeGameImpl()
 
     if (!ScriptContext)
         return false;
-    Shared::ScriptContext = ScriptContext;
     InitializationPhase = "native Lua state lookup";
     Health::SetPhase("native Lua state lookup");
     lua_State* MainThread = nullptr;
@@ -1293,8 +1550,6 @@ static bool InitializeGameImpl()
         ReportSchedulerError("lua_newthread returned null");
         return false;
     }
-    lua_ref(Shared::RobloxState, -1);
-    lua_pop(Shared::RobloxState, 1);
 
     InitializationPhase = "sandbox thread";
     Health::SetPhase("sandbox thread");
@@ -1306,7 +1561,7 @@ static bool InitializeGameImpl()
 
     InitializationPhase = "scoped require hook";
     Health::SetPhase("scoped require hook");
-    InstallScopedRequire(Shared::ExploitThread);
+    task_scheduler::InstallScopedRequire(Shared::ExploitThread);
 
     Shared::IsInitializedOnGame = true;
     g_InitExceptionCount = 0;
@@ -1339,9 +1594,14 @@ static bool InitializeGame()
         Shared::IsInitializedOnGame = false;
         Shared::RobloxState = nullptr;
         Shared::ExploitThread = nullptr;
-        ++g_InitExceptionCount;
+        const bool earlyTransition =
+            (InitializationPhase != nullptr &&
+             (strcmp(InitializationPhase, "ScriptContext lookup") == 0 ||
+              strcmp(InitializationPhase, "native Lua state lookup") == 0));
+        if (!earlyTransition)
+            ++g_InitExceptionCount;
         char Message[256]{};
-        if (g_InitExceptionCount >= kMaxInitExceptions)
+        if (!earlyTransition && g_InitExceptionCount >= kMaxInitExceptions)
         {
             Shared::JobStepLocked = true;
             snprintf(Message, sizeof(Message),
@@ -1361,9 +1621,6 @@ static bool InitializeGame()
 
 static bool ExecuteGameImpl()
 {
-    if (!Shared::IsInitializedOnGame || !Shared::ExploitThread || !Shared::RobloxState)
-        return false;
-
     g_StepPhase.store("DrainExecutionQueue", std::memory_order_release);
     DrainExecutionQueue(Shared::ExploitThread);
 
@@ -1393,7 +1650,7 @@ static bool ExecuteGameImpl()
     RemoteSpy::Tick(Shared::ExploitThread);
     g_StepPhase.store("Yielding::RunYield", std::memory_order_release);
     Yielding::RunYield();
-    Script::TickGCPause();
+    Script::ResetGcPauseOnThread(Shared::ExploitThread);
     g_StepPhase.store("ExecuteGameImpl_done", std::memory_order_release);
     return true;
 }
@@ -1413,22 +1670,22 @@ static bool ExecuteGame()
 
 static uintptr_t stepHook(uintptr_t Job, uintptr_t Stats)
 {
-    const Shared::JobStep_t origStep = Shared::OriginalStepFunction;
-    if (!origStep || origStep == &stepHook)
+    if (!Shared::OriginalStepFunction)
         return 0;
 
     g_StepThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+    g_StepCount.fetch_add(1, std::memory_order_relaxed);
     g_LastStepTickMs.store(GetTickCount64(), std::memory_order_release);
     g_InStepHook.store(true, std::memory_order_release);
 
     if (!Shared::JobStepLocked)
     {
+        // Arm the execute-fault shield only for the module's own game/script
+        // work, never for Roblox's unrelated thread-pool/timer callbacks.
         ScopedExecuteFaultSkip executeFaultSkip;
         g_StepPhase.store("wait_StepHookMutex", std::memory_order_release);
         std::lock_guard<std::mutex> stepLock(g_StepHookMutex);
-        const uintptr_t currentDm = task_scheduler::GetDataModel();
-        if (!Shared::JobStepLocked && currentDm && currentDm == Shared::LastDataModel && IsGameLoaded(currentDm) &&
-            Job == Shared::LastWaitingHybridScriptsJob && CheckMemory(Job))
+        if (!Shared::JobStepLocked)
         {
             if (!Shared::IsInitializedOnGame)
             {
@@ -1445,7 +1702,7 @@ static uintptr_t stepHook(uintptr_t Job, uintptr_t Stats)
 
     g_StepPhase.store("OriginalStepFunction", std::memory_order_release);
     g_InStepHook.store(false, std::memory_order_release);
-    const uintptr_t res = origStep(Job, Stats);
+    const uintptr_t res = Shared::OriginalStepFunction(Job, Stats);
     g_LastStepTickMs.store(GetTickCount64(), std::memory_order_release);
     g_StepPhase.store("between_steps", std::memory_order_release);
     return res;
@@ -1486,8 +1743,7 @@ void task_scheduler::TeleportHandler()
         Health::SetPhase("waiting hybrid job");
         LOGF("TaskScheduler", "Loaded DataModel=%p; waiting for hybrid script job",
              reinterpret_cast<void*>(Shared::LastDataModel));
-        while (!(GameWHSJ = task_scheduler::GetJobByTypeName("WaitingHybridScriptsJob", Shared::LastDataModel)) ||
-               !task_scheduler::GetScriptContext(Shared::LastDataModel))
+        while (!(GameWHSJ = task_scheduler::GetJobByTypeName("WaitingHybridScriptsJob", Shared::LastDataModel)))
         {
             beat();
             if (task_scheduler::GetDataModel() != Shared::LastDataModel || !IsGameLoaded(Shared::LastDataModel))
@@ -1497,8 +1753,20 @@ void task_scheduler::TeleportHandler()
 
         if (!GameWHSJ)
         {
-            Reset("hybrid job missing");
+            if (Shared::IsInitializedOnGame || Shared::LastWaitingHybridScriptsJob)
+                Reset("hybrid job missing");
             Shared::LastDataModel = 0;
+            Shared::LastWaitingHybridScriptsJob = 0;
+            Sleep(50);
+            continue;
+        }
+
+        // Wait until ScriptContext and its native Lua state are both reachable for this
+        // DataModel so we do not hook a half-destroyed or mid-teleport DataModel prematurely.
+        const uintptr_t sc = task_scheduler::GetScriptContext(Shared::LastDataModel);
+        if (!sc || !GetLuaStateForInstance(sc) || task_scheduler::GetDataModel() != Shared::LastDataModel)
+        {
+            Sleep(50);
             continue;
         }
 
@@ -1507,19 +1775,25 @@ void task_scheduler::TeleportHandler()
 
         if (!CheckMemory(Shared::LastWaitingHybridScriptsJob))
         {
-            Reset("hybrid job unreadable");
             Shared::LastDataModel = 0;
+            Shared::LastWaitingHybridScriptsJob = 0;
+            Sleep(50);
             continue;
         }
         const auto jobVFtable = *reinterpret_cast<uintptr_t**>(Shared::LastWaitingHybridScriptsJob);
         if (!jobVFtable)
         {
-            Reset("hybrid job vtable null");
             Shared::LastDataModel = 0;
+            Shared::LastWaitingHybridScriptsJob = 0;
+            Sleep(50);
             continue;
         }
-        if (jobVFtable != Shared::HybridJobVtable &&
-            (Shared::HybridJobVtable == nullptr || Shared::OriginalHybridJobVtable != jobVFtable))
+        const bool alreadyHookedVtable =
+            (Shared::HybridJobVtable != nullptr && jobVFtable == Shared::HybridJobVtable) ||
+            (CheckMemory(reinterpret_cast<uintptr_t>(jobVFtable + 8)) &&
+             jobVFtable[8] == reinterpret_cast<uintptr_t>(&stepHook));
+
+        if (!alreadyHookedVtable && (Shared::HybridJobVtable == nullptr || Shared::OriginalHybridJobVtable != jobVFtable))
         {
             auto* newVFtable = new uintptr_t[kJobVtableSlots]{};
             bool copiedAll = true;
@@ -1532,11 +1806,12 @@ void task_scheduler::TeleportHandler()
                 }
                 newVFtable[i] = jobVFtable[i];
             }
-            if (!copiedAll || newVFtable[8] == 0 || newVFtable[8] == reinterpret_cast<uintptr_t>(&stepHook))
+            if (!copiedAll)
             {
                 delete[] newVFtable;
-                Reset("hybrid job vtable unreadable");
                 Shared::LastDataModel = 0;
+                Shared::LastWaitingHybridScriptsJob = 0;
+                Sleep(50);
                 continue;
             }
 
@@ -1544,51 +1819,56 @@ void task_scheduler::TeleportHandler()
             Shared::OriginalStepFunction = reinterpret_cast<Shared::JobStep_t>(newVFtable[8]);
             newVFtable[8] = reinterpret_cast<uintptr_t>(&stepHook);
 
+            // Keep the previous vtable alive: a live job may still hold its
+            // vptr until the assignment below swaps it.
             Shared::HybridJobVtable = newVFtable;
         }
 
+        if (Shared::OriginalStepFunction == reinterpret_cast<Shared::JobStep_t>(&stepHook) ||
+            !Shared::OriginalStepFunction)
+        {
+            LOGF("TaskScheduler", "Refusing self-referential step hook");
+            Shared::LastDataModel = 0;
+            Shared::LastWaitingHybridScriptsJob = 0;
+            Sleep(100);
+            continue;
+        }
+
+        Shared::IsInitializedOnGame = false;
+        g_InitExceptionCount = 0;
         Shared::JobStepLocked = false;
         Health::SetPhase("job hooked");
 
-        if (task_scheduler::GetDataModel() != Shared::LastDataModel ||
-            !CheckMemory(Shared::LastWaitingHybridScriptsJob))
-        {
-            Reset("hybrid job invalidated before hook");
-            Shared::LastDataModel = 0;
-            Shared::LastWaitingHybridScriptsJob = 0;
-            continue;
-        }
-
-        if (!InstallJobVtableSafely())
-        {
-            Reset("hybrid job vtable swap failed");
-            Shared::LastDataModel = 0;
-            Shared::LastWaitingHybridScriptsJob = 0;
-            continue;
-        }
+        *reinterpret_cast<uintptr_t**>(Shared::LastWaitingHybridScriptsJob) =
+            static_cast<uintptr_t*>(Shared::HybridJobVtable);
         LOGF("TaskScheduler", "Installed job step callback; original=%p", Shared::OriginalStepFunction);
 
         while (true)
         {
             beat();
             uintptr_t currentDatamodel = task_scheduler::GetDataModel();
+            uintptr_t currentJob = currentDatamodel == Shared::LastDataModel
+                ? task_scheduler::GetJobByTypeName("WaitingHybridScriptsJob", currentDatamodel)
+                : 0;
 
             if (currentDatamodel != Shared::LastDataModel || !IsGameLoaded(currentDatamodel) ||
-                !CheckMemory(Shared::LastWaitingHybridScriptsJob) ||
-                (Shared::ScriptContext && !CheckMemory(Shared::ScriptContext)))
+                (currentJob && currentJob != Shared::LastWaitingHybridScriptsJob))
             {
-                LOGF("TaskScheduler", "DataModel changed/left (old=%p new=%p); resetting",
-                     reinterpret_cast<void*>(Shared::LastDataModel), reinterpret_cast<void*>(currentDatamodel));
+                LOGF("TaskScheduler", "DataModel/job changed (oldDm=%p newDm=%p oldJob=%p newJob=%p); resetting",
+                     reinterpret_cast<void*>(Shared::LastDataModel), reinterpret_cast<void*>(currentDatamodel),
+                     reinterpret_cast<void*>(Shared::LastWaitingHybridScriptsJob), reinterpret_cast<void*>(currentJob));
                 char reason[160]{};
-                snprintf(reason, sizeof(reason), "DataModel changed or unloaded (old=%p new=%p)",
+                snprintf(reason, sizeof(reason), "DataModel or job changed (old=%p new=%p)",
                          reinterpret_cast<void*>(Shared::LastDataModel), reinterpret_cast<void*>(currentDatamodel));
                 Reset(reason);
                 Shared::LastDataModel = 0;
                 Shared::LastWaitingHybridScriptsJob = 0;
+                // Brief settle window so half-destroyed teleport DataModels do not re-trigger immediately.
+                Sleep(150);
                 break;
             }
 
-            Sleep(5);
+            Sleep(20);
         }
     }
 }
@@ -1605,9 +1885,7 @@ class CompileWorkerPool
             if (!m_started)
             {
                 m_started = true;
-                const unsigned hw = std::thread::hardware_concurrency();
-                const unsigned workers = (hw >= 8) ? 4u : ((hw >= 4) ? 3u : 2u);
-                for (unsigned i = 0; i < workers; ++i)
+                for (int i = 0; i < 2; ++i)
                     m_workers.emplace_back([this]() { WorkerLoop(); });
             }
             m_queue.push_back(std::move(work));

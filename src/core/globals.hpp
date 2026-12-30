@@ -46,7 +46,6 @@ inline uintptr_t ScriptContext;
 inline lua_State* ExploitThread;
 inline lua_State* RobloxState;
 inline int RobloxPcallRef = LUA_NOREF;
-inline global_State* RobloxPcallGlobal = nullptr;
 
 inline std::atomic<uint64_t> StateGeneration{0};
 inline std::atomic<uintptr_t> HiddenGuiPtr{0};
@@ -81,6 +80,7 @@ inline std::atomic_bool IsInitializedOnGame{false};
 // DataModel. Lets the renderer skip its idle ImGui frame while no script can
 // be observing input, and lets the scheduler skip its forced full GC.
 inline std::atomic_bool AnyUserScriptRequested{false};
+inline std::atomic_bool HasLoweredIdentityThread{false};
 inline int InitStage = 6;
 
 // WHSJ vtable hook

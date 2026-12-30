@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="assets/logo-mark.png" width="160" alt="Orion logo">
+  <img src="assets/logo-mark.png" width="160" alt="Haze logo">
 </p>
 
-<h1 align="center">Orion Module</h1>
+<h1 align="center">Haze Module</h1>
 
 <p align="center">
-  Native Luau execution environment, scripting API, overlay UI and diagnostics server for the Orion executor.
+  Native Luau execution environment, scripting API, overlay UI and diagnostics server for the Haze executor.
 </p>
 
 <p align="center">
@@ -15,9 +15,9 @@
   <img alt="License" src="https://img.shields.io/badge/license-GPL--3.0-blue">
 </p>
 
-> **Module version:** `1.8.23`
-> **Target client:** `0.751.0.7511608` (`version-dad5a61e875c45b3 supported`)
-> **Repository:** [Orion-Executor/Module](https://github.com/Orion-Executor/Module)
+> **Module version:** `1.0.0`
+> **Target client:** `0.751.0.7511605` (`version-52ce6b53b208434f supported`)
+> **Repository:** [Haze-Executor/Module](https://github.com/Haze-Executor/Module)
 
 ---
 
@@ -25,8 +25,8 @@
 
 | Repository | Role |
 | --- | --- |
-| [Orion-Executor/Module](https://github.com/Orion-Executor/Module) | This repository: the native `Module.dll` runtime, API, overlay and diagnostics. |
-| [Orion-Executor/Emulator](https://github.com/Orion-Executor/Emulator) | The `RobloxPlayerBeta.dll` emulator: PE restore, client startup, stealth hooks and `Module.dll` loading. |
+| [Haze-Executor/Module](https://github.com/Haze-Executor/Module) | This repository: the native `Module.dll` runtime, API, overlay and diagnostics. |
+| [Haze-Executor/Emulator](https://github.com/Haze-Executor/Emulator) | The `RobloxPlayerBeta.dll` emulator: PE restore, client startup, stealth hooks and `Module.dll` loading. |
 
 ---
 
@@ -50,14 +50,14 @@
 - [Repository Layout](#repository-layout)
 - [Troubleshooting](#troubleshooting)
 - [Security and Responsible Use](#security-and-responsible-use)
-- [Special thanks](#special-thanks)
+- [Contributors](#contributors)
 - [License](#license)
 
 ---
 
 ## Overview
 
-**Orion Module** is the native `Module.dll` payload loaded into the Roblox Windows client by the Orion emulator. It hooks the client task scheduler and script VM, initializes a sandboxed executor environment, registers the Lua libraries, and runs scripts sent from the Orion desktop application.
+**Haze Module** is the native `Module.dll` payload loaded into the Roblox Windows client by the Haze emulator. It hooks the client task scheduler and script VM, initializes a sandboxed executor environment, registers the Lua libraries, and runs scripts sent from the Haze desktop application.
 
 The module is responsible for the full scripting runtime:
 
@@ -70,7 +70,7 @@ The module is responsible for the full scripting runtime:
 - Serving the desktop application over a token-authenticated loopback TCP bridge.
 - Verifying build identity and release signatures.
 
-The module is designed to be paired with the [Orion Emulator (`RobloxPlayerBeta.dll`)](https://github.com/Orion-Executor/Emulator) and the Orion desktop application. The source tree also includes `tools/` for deterministic smoke checks, script delivery, release signing and build identity generation.
+The module is designed to be paired with the [Haze Emulator (`RobloxPlayerBeta.dll`)](https://github.com/Haze-Executor/Emulator) and the Haze desktop application. The source tree also includes `tools/` for deterministic smoke checks, script delivery, release signing and build identity generation.
 
 ---
 
@@ -85,7 +85,7 @@ The module is designed to be paired with the [Orion Emulator (`RobloxPlayerBeta.
 - Supports yielding and resume-safe execution.
 - Compiles scripts to Luau bytecode through the client-compatible compiler path.
 - Provides `getperf()` / `getperf_history()` timing data, including compile time, bytecode size, execution time, yield count, memory usage and cache hits.
-- Supports auto-execution scripts, teleport queues and script dispatch from the Orion app.
+- Supports auto-execution scripts, teleport queues and script dispatch from the Haze app.
 - Supports Actor VM execution through `run_on_actor`, `run_on_thread`, actor communication channels and `LuaStateProxy`.
 - Includes `loadstring`, environment/proxy helpers, closure cloning, hooking and bytecode inspection.
 
@@ -122,13 +122,11 @@ Examples of supported compatibility behavior:
 
 The module includes an ImGui-based overlay rendered over the Roblox window:
 
-- Main Orion panel with Editor, Output, Scripts, Settings and Instances tabs.
+- Main Haze panel with Editor, Output, Scripts, Settings and Instances tabs.
 - Chunked Explorer refresh: scans in small time slices with a node cap, keeps the previous snapshot visible while rebuilding and refreshes automatically every 15 seconds.
 - Properties view with reflection metadata and editable property controls.
 - Output viewer with level/source filters, search, copy and `.log` export.
 - Script editor tabs with persistent tab state.
-- Built-in editor shortcuts (`Ctrl+A/C/V/X`, undo/redo) keep working while the panel holds the keyboard: ImGui modifiers are tracked from the window key messages instead of the hooked key-state exports.
-- `getgc` / `filtergc` walk the GC page list directly (weak-key result table, GC paused only during the walk) and the executor environment exposes a full Luau `collectgarbage` (`collect`, `count`, `countb`, `step`, `isrunning`, `stop`, `restart`) in place of Roblox's count-only stub.
 - Independent Lua-created `imgui` windows for scripts.
 - Drawing and DrawingImmediate overlay rendered through the shared overlay draw list.
 - FPS overlay (opt-in) and optional custom shader overlay pass.
@@ -139,9 +137,9 @@ The module includes an ImGui-based overlay rendered over the Roblox window:
 
 Optional local Model Context Protocol server for AI tooling:
 
-- Off by default; enabled with `%APPDATA%\Orion\mcp.on` or the Settings UI.
+- Off by default; enabled with `%APPDATA%\Haze\mcp.on` or the Settings UI.
 - Streamable HTTP on `127.0.0.1:38210/mcp` through `38229/mcp`, loopback only.
-- Bearer token authentication using `%LOCALAPPDATA%\Orion\mcp.token`.
+- Bearer token authentication using `%LOCALAPPDATA%\Haze\mcp.token`.
 - Token and instance metadata are written with current-user-only ACLs.
 - Rate limited to 120 requests/second.
 - 256-entry audit ring exposed through `get_mcp_audit`.
@@ -178,7 +176,7 @@ Optional local Model Context Protocol server for AI tooling:
 ### Trust and Release Identity
 
 - Build watermark generation at build time (`tools/gen_build_watermark.py`).
-- `.orion` PE watermark section and build identity validation.
+- `.haze` PE watermark section and build identity validation.
 - Embedded Lua blobs encrypted with build-specific watermark key material.
 - Release signature verification using ECDSA P-256 / SHA-256 and sidecar `.sig` files.
 - Release tooling:
@@ -195,10 +193,10 @@ Optional local Model Context Protocol server for AI tooling:
 
 ## Runtime Architecture
 
-Orion Module is loaded as `Module.dll` next to the Roblox client binaries. The emulator loads the module after restoring the original client PE and starting the client process.
+Haze Module is loaded as `Module.dll` next to the Roblox client binaries. The emulator loads the module after restoring the original client PE and starting the client process.
 
 ```text
-Orion desktop app / script sender
+Haze desktop app / script sender
         │
         │  TCP 127.0.0.1:6969 (token + framed script)
         ▼
@@ -213,21 +211,21 @@ Module.dll ───────────────────────
   ├─ Diagnostics, health and crash handler             │
   └─ Trust identity / signature verification           │
         ▲                                              │
-        │  LoadLibrary + orion_emu_attach             │
+        │  LoadLibrary + haze_emu_attach             │
         │                                              │
-RobloxPlayerBeta.dll (Orion Emulator) ─────────────────┘
+RobloxPlayerBeta.dll (Haze Emulator) ─────────────────┘
 ```
 
 Key startup stages:
 
 1. Client starts and loads `Module.dll` through the emulator.
 2. `DllMain` stores the module handle and applies the Luau patch.
-3. `orion_emu_attach` binds the emulator API and starts the module thread.
+3. `haze_emu_attach` binds the emulator API and starts the module thread.
 4. Logging, build identity, PE marker and health monitoring initialize.
 5. Communication, instance control and optional MCP listeners start.
 6. The task scheduler finds the `ScriptContext` / VM and installs hooks.
 7. The environment is initialized and embedded bootstrap scripts are decrypted and executed.
-8. Scripts are accepted from the Orion app or queued teleport/auto-exec sources.
+8. Scripts are accepted from the Haze app or queued teleport/auto-exec sources.
 
 ---
 
@@ -237,71 +235,62 @@ The complete registered surface is available at runtime through the API manifest
 
 ### Environment and Execution
 
-- `loadstring`, `runbytecode`, `getgenv`, `getrenv`, `gettenv`, `getsenv`, `getmenv`, `getreg`, `getregistry`
-- `getgc`, `filtergc`, `collectgarbage`, `getfilter`, `getthreads`, `getallthreads`, `getloadedmodules`, `getmodules`
-- `getinstances`, `getallinstances`, `getnilinstances`, `getinstancesbyclass`, `getinstancesbytag`, `get_instances_by_tag`, `getinstancecache`, `getservice`
-- `getactors`, `get_current_actor`, `getcurrentactor`, `getactorthreads`, `getactorfromthread`, `getactorfromstate`, `get_actor_from_state`, `getdeletedactors`, `get_deleted_actors`
-- `run_on_actor`, `runonactor`, `run_on_thread`, `runonthread`, `isparallel`, `checkparallel`, `create_comm_channel`, `createcommchannel`, `get_comm_channel`, `getcommchannel`
+- `loadstring`, `getgenv`, `getrenv`, `gettenv`, `getsenv`, `getreg`, `getregistry`
+- `getgc`, `filtergc`, `getthreads`, `getallthreads`, `getloadedmodules`
+- `getinstances`, `getnilinstances`, `getinstancesbyclass`, `getinstancecache`
+- `getactors`, `get_current_actor`, `getactorthreads`, `getactorfromthread`, `getdeletedactors`
+- `run_on_actor`, `run_on_thread`, `create_comm_channel`, `get_comm_channel`
 - `LuaStateProxy.new`, `getluastate`, `getgamestate`, `getactorstates`
-- `identifyexecutor`, `getexecutorname`, `getexecutorversion`, `getbuildinfo`, `getfingerprint`, `get_process_identifier`
-- `getperf`, `getperf_history`, `getfflag`, `setfflag`, `getfpscap`, `setfpscap`, `calltrace`, `calltracemark`
-- `saveinstance`, `saveplace`, `decompile`, `disassemble`, `createmodule`, `create_toast`, `toast_notification`
+- `identifyexecutor`, `getexecutorname`, `getexecutorversion`, `getbuildinfo`
+- `getperf`, `getperf_history`, `getfflag`, `setfflag`, `getfpscap`, `setfpscap`
+- `saveinstance`, `saveplace`, `decompile`, `disassemble`
 - `queue_on_teleport`, `clear_teleport_queue`
-- `getosinfo`, `getuptime`, `getmemoryusage`, `getscreenresolution`, `getmonotonictime`, `gettimezone`, `getcpucount`, `getmonitorcount`, `getprocessuptime`
-- `formatbytes`, `formatduration`, `deepclone`, `deepfreeze`, `deepequal`, `tablekeys`, `tablevalues`, `tablecount`, `tablemerge`, `tableinvert`, `tableisarray`, `tablecontains`, `tablefind`, `tableflatten`, `tableunique`, `tablechunk`
-- `strtrim`, `strsplit`, `strstartswith`, `strendswith`, `strreplace`, `getwindowtitle`, `setwindowtitle`, `setwindowicon`, `set_capture_excluded`, `is_capture_excluded`, `GetObjects`, `getobjects`, `getobjectreferences`, `getfunctionreferences`, `getcurrentline`, `getuserdatatag`, `getresumethread`
 
-### Closures, Hooks, Debug and Metatables
+### Closures, Hooks and Scripts
 
-- `hookfunction`, `hookfunc`, `replaceclosure`, `hookmetamethod`, `restoremetamethod`, `hookproto`, `restorefunction`, `restorefunc`, `restoreproto`, `isfunctionhooked`, `isprotohooked`
-- `isfunctionprotected`, `is_function_protected`, `isprotectedfunction`, `newcclosure`, `newlclosure`, `wrapclosure`, `clonefunction`, `getfunctionhash`, `getfunctionbytecode`, `getclosureinfo`, `get_closure_info`
-- `checkcaller`, `iscclosure`, `islclosure`, `isexecutorclosure`, `isourclosure`, `checkclosure`, `isexecutorfunction`, `isnewcclosure`, `isccustomcclosure`, `getwrappedoriginal`
-- `compareclosures`, `comparefunctions`, `comparefunction`, `setstackhidden`, `sethiddenstack`, `set_stack_hidden`, `ishiddenstack`, `ishidden`, `isstackhidden`, `is_stack_hidden`, `setname`, `setfenv`
-- `getnamecallmethod`, `setnamecallmethod`, `setreadonly`, `isreadonly`, `iswritable`, `iswriteable`, `getrawmetatable`, `setrawmetatable`, `makereadonly`, `makewriteable`, `makewritable`, `getmetafield`, `hasmetafield`, `hasmetatable`, `isprotected`, `is_protected`
-- `getscriptbytecode`, `dumpstring`, `getscriptclosure`, `getscriptfunction`, `getscriptfromthread`, `getscriptfromfunction`, `get_script_from_function`, `getscripts`, `getrunningscripts`, `getcallingscript`, `getscripthash`, `iscorescript`
-- `getscriptthread`, `getscriptglobals`, `isourthread`, `is_our_thread`, `isexecutorthread`
-- `debug`: `isuntouched`, `setuntouched`, `isvalidlevel`, `validlevel`, `setstack`, `getstack`, `getconstant`, `setconstant`, `getconstants`, `getproto`, `getprotos`, `getupvalue`, `setupvalue`, `getupvalues`, `getinfo`, `setspoofsource`, `getspoofsource`
+- `hookfunction`, `hookmetamethod`, `hookproto`, `restorefunction`, `restoreproto`
+- `newcclosure`, `newlclosure`, `clonefunction`, `getfunctionhash`, `getfunctionbytecode`
+- `checkcaller`, `iscclosure`, `islclosure`, `isexecutorclosure`, `isnewcclosure`
+- `getscriptbytecode`, `getscriptclosure`, `getscriptfromthread`, `getscripts`, `getrunningscripts`, `getcallingscript`
+- `getscriptthread`, `getscriptglobals`, `getsenv`, `getmenv`
+- `islclosure`, `isourthread`, `isexecutorthread`
 
 ### Reflection and Instances
 
-- `getproperties`, `get_properties`, `getcallbackvalue`, `get_callback_value`, `setcallbackvalue`, `set_callback_value`, `getcallbackmember`, `get_callback_member`, `setcallbackmember`, `set_callback_member`, `getcallbackthread`, `get_callback_thread`, `geteventmember`, `get_event_member`
-- `gethiddenproperty`, `get_hidden_property`, `gethiddenprop`, `get_hidden_prop`, `gethiddenproperties`, `get_hidden_properties`, `sethiddenproperty`, `set_hidden_property`, `sethiddenprop`, `set_hidden_prop`
-- `isscriptable`, `is_scriptable`, `setscriptable`, `set_scriptable`, `getpcd`, `getpcdprop`, `getbspval`, `getreferencedby`, `getreferences`, `getattributes`
+- `getproperties`, `getcallbackvalue`, `setcallbackvalue`
+- `gethiddenproperty`, `gethiddenproperties`, `sethiddenproperty`
+- `isscriptable`, `setscriptable`
 - `getthreadidentity`, `setthreadidentity`
-- `getsimulationradius`, `setsimulationradius`, `isnetworkowner`, `getspecialinfo`
+- `getsimulationradius`, `setsimulationradius`, `isnetworkowner`
 - `cloneref`, `clonereference`, `compareinstances`, `gethui`
-- `fireclickdetector`, `firetouchinterest`, `fireproximityprompt`, `setproximitypromptduration`, `getproximitypromptduration`
-- `getcustomasset`, `writecustomasset`, `getrendersteppedlist`
+- `fireclickdetector`, `firetouchinterest`, `fireproximityprompt`
+- `getcustomasset`, `getrendersteppedlist`
 
 ### Signals
 
-- `getconnections`, `getfriends`, `get_signal_cons`, `getconnection`, `firesignal`, `cfiresignal`, `c_fire_signal`, `defersignal`, `replicatesignal`
+- `getconnections`, `getconnection`, `firesignal`, `replicatesignal`
 - `cansignalreplicate`, `getsignalarguments`, `getsignalargumentsinfo`, `getsignalwhitelist`
-- `isluaconnection`, `is_lua_connection`, `isconnectionenabled`, `is_connection_enabled`, `setconnectionenabled`, `set_connection_enabled`, `getconnectionthread`, `get_connection_thread`, `getconnectionfunction`, `get_connection_function`, `iswaitingconnection`, `is_waiting_connection`, `isgamescriptconnection`, `is_game_script_connection`
-- `hooksignal`, `issignalhooked`, `is_signal_hooked`, `restoresignal`
+- `hooksignal`, `issignalhooked`, `restoresignal`
 
-### Drawing, Input, Console and UI
+### Drawing and UI
 
 - `Drawing.new` for `Line`, `Text`, `Circle`, `Square` / `Rectangle`, `Triangle`, `Quad`, `Image`, `Font`, `Shader`
-- `createrenderobj`, `createrenderobject`, `isrenderobj`, `isrenderobject`, `is_render_obj`, `getrenderproperty`, `get_render_property`, `getrenderpropvalue`, `setrenderproperty`, `set_render_property`, `cleardrawcache`, `clear_draw_cache`
+- `isrenderobj`, `getrenderproperty`, `setrenderproperty`, `cleardrawcache`
 - `DrawingImmediate.GetPaint`, `Line`, `Circle`, `FilledCircle`, `Triangle`, `FilledTriangle`, `Rectangle`, `FilledRectangle`, `Quad`, `FilledQuad`, `Text`, `OutlinedText`
 - `DrawFont.Register` with TTF/OTF data, optional glyph ranges and `GetTextBounds`
 - `imgui.create`, `imgui.setvsync` and chained window controls (`Text`, `Button`, `Checkbox`, `SliderFloat`, `SliderInt`, `InputText`, `ColorPicker`, `CollapsingHeader`, `SameLine`, `Separator`, `destroy`)
-- Input & Clipboard: `setclipboard`, `setrbxclipboard`, `getclipboard`, `toclipboard`, `messagebox`, `gethwid`, `isrbxactive`, `isgameactive`, `iswindowactive`, `keypress`, `keyclick`, `keytap`, `keyrelease`, `mouse1click`, `mouse1press`, `mouse1release`, `mouse2click`, `mouse2press`, `mouse2release`, `mousemoverel`, `mousemoveabs`, `mousescroll`, `getmousestate`, `setmousestate`, `iskeydown`, `iskeytoggled`
-- Console: `rconsoleinfo`, `info`, `rconsolewarn`, `rconsoleerr`, `rconsoleerror`, `rconsoleshow`, `rconsolehide`, `rconsoletoggle`, `rconsoletop`, `rconsoleclose`, `rconsolehidden`
 
 ### Data, Filesystem and Network
 
-- `crypt.hash`, `crypt.hmac`, `crypt.encrypt`, `crypt.decrypt`, `crypt.generatebytes`, `crypt.generatekey`, `crypt.random`, plus `crypt.vigenere`, `crypt.morse`, `crypt.railfence`, `crypt.binary`, `crypt.rle`, `crypt.hex`, `crypt.url`, `crypt.base64`, `crypt.base32`, `crypt.base85`
-- `base64encode`, `base64decode`, `base64_encode`, `base64_decode`, `base32encode`, `base32decode`, `base85encode`, `base85decode`, `lz4compress`, `lz4decompress`, `zstdcompress`, `zstddecompress`
+- `crypt.hash`, `crypt.hmac`, `crypt.encrypt`, `crypt.decrypt`, `crypt.generatebytes`, `crypt.generatekey`, `crypt.random`
+- `base64encode`, `base64decode`, `lz4compress`, `lz4decompress`, `zstdcompress`, `zstddecompress`
 - `json.encode`, `json.decode`, `json.decodeSafe`, `json.validate`, `json.format`, `json.minify`, plus helpers and aliases
 - `Regex.new`, `Regex.Escape` / `Regex.escape`, `Match`, `MatchMany`, `Replace`
-- `writefile`, `readfile`, `appendfile`, `delfile`, `isfile`, `listfiles`, `makefolder`, `delfolder`, `isfolder`, `copyfile`, `movefile`, `renamefile`, `getfilesize`, `getfilemodified`, `ensurefolder`, `getfileextension`, `getfilename`, `getparentfolder`, `isfolderempty`, `truncatefile`, `getfilecount`, `getfiles`, `getfolders`, `readfilelines`, `writefilelines`, `readfilebytes`, `writefilebytes`, `findfiles`, `dofile`, `loadfile`, `runfile`, `runfileasync`, `writefileasync`, `readfileasync`, `appendfileasync`, `loadfileasync`
-- File Dialogs: `openfiledialog`, `openfilesdialog`, `openfolderdialog`, `savefiledialog`
-- `request`, `http_request`, `HttpPost`, `Cookie`, `Fingerprint`, `WebSocket.connect`
+- `writefile`, `readfile`, `appendfile`, `delfile`, `isfile`, `listfiles`, `makefolder`, `delfolder`, `dofile`, `loadfile`, `writefileasync`, `readfileasync`, file dialogs
+- `request`, `http_request`, `WebSocket.connect`
 - `net` (opt-in): `net.is_available`, `net.on_send`, `net.on_receive`, `net.send`, `net.receive`, `Packet`, `ChannelId`
-- `raknet`: `raknet.send`, `raknet.receive`, `raknet.add_send_hook`, `raknet.add_receive_hook`, `raknet.remove_send_hook`, `raknet.remove_receive_hook`, `raknet.removeallsendhooks`, `raknet.removeallreceivehooks`, `raknet.BitStream`, `raknet.getpacketlog`, `raknet.desync`, `raknet.desyncping`, `raknet.status`
-- `oth.hook`, `oth.unhook`, `oth.get_original_thread`, `oth.get_root_callback`, `oth.is_hook_thread`, `checkcallstack`
+- `raknet` (opt-in): `raknet.send`, `raknet.receive`, `raknet.add_send_hook`, `raknet.add_receive_hook`, `raknet.BitStream`, `raknet.getpacketlog`, `raknet.desync`, `raknet.desyncping`
+- `oth.hook`, `oth.unhook`, `oth.get_original_thread`, `oth.get_root_callback`, `oth.is_hook_thread`
 
 > The runtime API is intentionally broad. `net` and `raknet` are disabled by default because packet-level hooks carry account risk.
 
@@ -334,10 +323,10 @@ The internal UI is rendered inside the Roblox window by the module renderer.
 
 The MCP server is optional and off by default.
 
-- Enable it from **Settings → General → MCP server** or create `%APPDATA%\Orion\mcp.on`.
+- Enable it from **Settings → General → MCP server** or create `%APPDATA%\Haze\mcp.on`.
 - Listen address: `127.0.0.1:38210` through `127.0.0.1:38229` (next free port).
 - Transport: Streamable HTTP (`/mcp`).
-- Authentication: bearer token from `%LOCALAPPDATA%\Orion\mcp.token`.
+- Authentication: bearer token from `%LOCALAPPDATA%\Haze\mcp.token`.
 - Token, information and instance registry files are written with current-user-only permissions.
 - Requests are rate limited to 120/second.
 - Recent requests are recorded in a 256-entry audit ring and mirrored to the Output log.
@@ -369,9 +358,9 @@ The settings card includes a **Copy command** action that creates a ready-to-use
 
 ### Crash Handling
 
-Crash logs under `%LOCALAPPDATA%\Orion\Crashlogs` include:
+Crash logs under `%LOCALAPPDATA%\Haze\Crashlogs` include:
 
-- Orion module version and supported target client version.
+- Haze module version and supported target client version.
 - Active offset RVAs.
 - Loaded module map.
 - Registers and exception details.
@@ -387,7 +376,7 @@ Crash logs under `%LOCALAPPDATA%\Orion\Crashlogs` include:
 
 ## Configuration and Feature Gates
 
-Marker files live in `%APPDATA%\Orion`. Library gates are read when an environment is created, so changing them takes effect on the next inject or teleport. Runtime gates poll their marker at most every 500 ms.
+Marker files live in `%APPDATA%\Haze`. Library gates are read when an environment is created, so changing them takes effect on the next inject or teleport. Runtime gates poll their marker at most every 500 ms.
 
 | Gate | Marker | Default | Effect |
 | --- | --- | --- | --- |
@@ -407,10 +396,10 @@ Marker files live in `%APPDATA%\Orion`. Library gates are read when an environme
 
 ## Communication Protocol
 
-The Orion desktop application talks to the module through a loopback TCP server.
+The Haze desktop application talks to the module through a loopback TCP server.
 
 - Address: `127.0.0.1:6969`
-- Token file: `%LOCALAPPDATA%\Orion\port.token`
+- Token file: `%LOCALAPPDATA%\Haze\port.token`
 - Token format: 32 ASCII hexadecimal bytes, regenerated on each injection.
 - Frame format:
 
@@ -440,13 +429,13 @@ close
 - **C++ Standard:** C++20 (`/std:c++20`)
 - **Python:** Python 3.12 (smoke checks and release tooling)
 - **Dependencies:** All third-party libraries are vendored under `third_party/` (`cpp-httplib`, `cpr`, `curl`, `imgui`, `ixwebsocket`, `luau`, `mbedtls`, `monaco`, `nlohmann`, `psa`, `tovek`, `webview2`, `zstd`). No separate `vcpkg` install is required.
-- **Target client:** `0.751.0.7511608` (`version-dad5a61e875c45b3 supported`). Offsets must match the installed client version.
+- **Target client:** `0.751.0.7511605` (`version-52ce6b53b208434f supported`). Offsets must match the installed client version.
 
 ### Toolset Matrix
 
 | Environment | Toolset | Notes |
 | --- | --- | --- |
-| Default (`Orion.vcxproj`) | `v143` | Visual Studio 2022 and Visual Studio 2026 Build Tools with `v143` installed; used by CI |
+| Default (`Haze.vcxproj`) | `v143` | Visual Studio 2022 and Visual Studio 2026 Build Tools with `v143` installed; used by CI |
 | Optional | `v145` | Visual Studio 2026 Build Tools; pass `/p:PlatformToolset=v145` |
 
 ---
@@ -455,27 +444,27 @@ close
 
 ### Visual Studio
 
-1. Open `Orion.sln`.
+1. Open `Haze.sln`.
 2. Select configuration **Release** and platform **x64**.
 3. Build the solution (`Ctrl+Shift+B`).
 
 ### MSBuild CLI
 
 ```powershell
-msbuild Orion.sln /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+msbuild Haze.sln /p:Configuration=Release /p:Platform=x64 /m /v:minimal
 ```
 
 Override the toolset or version when needed:
 
 ```powershell
 # Visual Studio 2026 toolset
-msbuild Orion.sln /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v145 /m /v:minimal
+msbuild Haze.sln /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v145 /m /v:minimal
 
 # Custom version (default comes from src/core/module_info.hpp)
-msbuild Orion.sln /p:Configuration=Release /p:Platform=x64 /p:OrionVersion=1.6.9 /m /v:minimal
+msbuild Haze.sln /p:Configuration=Release /p:Platform=x64 /p:HazeVersion=1.0.0 /m /v:minimal
 ```
 
-`ORION_VERSION` in `src/core/module_info.hpp` is the single source of truth for the module version. `Orion.vcxproj` and `.github/workflows/release.yml` read it from there.
+`HAZE_VERSION` in `src/core/module_info.hpp` is the single source of truth for the module version. `Haze.vcxproj` and `.github/workflows/release.yml` read it from there.
 
 ### Build Outputs
 
@@ -489,7 +478,7 @@ is vendored under `third_party/tovek`. Rebuild it with the pinned nightly
 toolchain when changing the wrapper:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\build_tovek.ps1
+powershell -ExecutionPolicy Bypass -File toolsuild_tovek.ps1
 ```
 
 ### Generated Files
@@ -515,9 +504,9 @@ python tools/ci_smoke.py
 
 The deterministic suite validates:
 
-- `ORION_VERSION`, supported client version and tag consistency with `offsets/client.hpp`.
+- `HAZE_VERSION`, supported client version and tag consistency with `offsets/client.hpp`.
 - Toolset and README build documentation consistency.
-- Every `src/**/*.cpp` file is registered in `Orion.vcxproj`.
+- Every `src/**/*.cpp` file is registered in `Haze.vcxproj`.
 - MCP tool schemas are valid JSON, uniquely named and include required tools.
 - Crash handler version/offset/module diagnostics.
 - Structured lifecycle events.
@@ -525,7 +514,7 @@ The deterministic suite validates:
 - API manifest signatures and library metadata.
 - Build watermark wiring across identity, signature, updater and execution.
 - Embedded Lua script encryption and watermark validation.
-- PE `.orion` section and release verifier checks.
+- PE `.haze` section and release verifier checks.
 - Release signature verification wiring.
 - `saveinstance` format and checkpoint resume support.
 - `getperf` cleanup behavior.
@@ -534,13 +523,13 @@ The deterministic suite validates:
 
 ### Live Local Smoke Test
 
-With an injected Orion client running:
+With an injected Haze client running:
 
 ```powershell
 python tools/ci_smoke.py --live
 ```
 
-Live mode sends `tests/local_smoke.lua` through the local `127.0.0.1:6969` listener, writes `orion_smoke_result.json` into the Orion workspace, and prints the JSON report.
+Live mode sends `tests/local_smoke.lua` through the local `127.0.0.1:6969` listener, writes `haze_smoke_result.json` into the Haze workspace, and prints the JSON report.
 
 ### Additional Test Scripts
 
@@ -553,7 +542,7 @@ Live mode sends `tests/local_smoke.lua` through the local `127.0.0.1:6969` liste
 - `tools/auto_sunc.py` / `tools/auto_debunc.py` — suite runners.
 - `tools/send_script.py` — send a script to a running client.
 
-For live client tests, run one Roblox client at a time and do not rebuild while a client is running. Release builds only write `Logs.log` while `%APPDATA%\Orion\logs.on` exists.
+For live client tests, run one Roblox client at a time and do not rebuild while a client is running. Release builds only write `Logs.log` while `%APPDATA%\Haze\logs.on` exists.
 
 ---
 
@@ -569,7 +558,7 @@ The GitHub workflow `.github/workflows/release.yml` runs on pushes to `master`, 
 - Publishes a release when `src/core/module_info.hpp` changes, a version tag is pushed, or the workflow is manually dispatched.
 - `.github/workflows/format.yml` runs `clang-format` checks.
 
-Version bumps are intentionally explicit: update `ORION_VERSION` in `src/core/module_info.hpp` as part of the change.
+Version bumps are intentionally explicit: update `HAZE_VERSION` in `src/core/module_info.hpp` as part of the change.
 
 ---
 
@@ -577,13 +566,13 @@ Version bumps are intentionally explicit: update `ORION_VERSION` in `src/core/mo
 
 | Path | Purpose |
 | --- | --- |
-| `%APPDATA%\Orion\` | Feature gate markers (`logs.on`, `mcp.on`, `net.on`, `raknet.on`, `internal-ui.off`, `autoexec.off`, `fps-overlay.on`, `auto-update.on`). |
-| `%LOCALAPPDATA%\Orion\port.token` | Per-injection communication token for TCP `6969`. |
-| `%LOCALAPPDATA%\Orion\mcp.token` | MCP bearer token while MCP is running. |
-| `%LOCALAPPDATA%\Orion\Crashlogs\` | Crash reports with version, offsets, registers and stack data. |
-| `Orion/workspace/` | Script workspace directory (`readfile`, `writefile`, `getcustomasset`, smoke results). Located beside the client version folders (for ExploitStrap: `%LOCALAPPDATA%\ExploitStrap\Versions\Orion\Workspace`; fallback: `%LOCALAPPDATA%\Roblox\Versions\Orion\Workspace`). |
-| `Orion/autoexec/` | Auto-executed `.txt` / `.lua` / `.luau` scripts watched by the module. |
-| `Orion/Scripts/` | Script directory created alongside the workspace. |
+| `%APPDATA%\Haze\` | Feature gate markers (`logs.on`, `mcp.on`, `net.on`, `raknet.on`, `internal-ui.off`, `autoexec.off`, `fps-overlay.on`, `auto-update.on`). |
+| `%LOCALAPPDATA%\Haze\port.token` | Per-injection communication token for TCP `6969`. |
+| `%LOCALAPPDATA%\Haze\mcp.token` | MCP bearer token while MCP is running. |
+| `%LOCALAPPDATA%\Haze\Crashlogs\` | Crash reports with version, offsets, registers and stack data. |
+| `Haze/workspace/` | Script workspace directory (`readfile`, `writefile`, `getcustomasset`, smoke results). Located beside the client version folders (for ExploitStrap: `%LOCALAPPDATA%\ExploitStrap\Versions\Haze\Workspace`; fallback: `%LOCALAPPDATA%\Roblox\Versions\Haze\Workspace`). |
+| `Haze/autoexec/` | Auto-executed `.txt` / `.lua` / `.luau` scripts watched by the module. |
+| `Haze/Scripts/` | Script directory created alongside the workspace. |
 | `Logs.log` / `Logs.prev.log` | Diagnostic log next to `Module.dll` when `logs.on` is present. |
 
 ---
@@ -625,7 +614,7 @@ module/
 ├─ third_party/                  Vendored native dependencies
 ├─ assets/                       README logo and documentation assets
 ├─ .github/workflows/            CI, clang-format and release workflows
-├─ Orion.vcxproj / Orion.sln     Visual Studio project
+├─ Haze.vcxproj / Haze.sln     Visual Studio project
 ├─ README.md
 └─ LICENSE
 ```
@@ -638,20 +627,20 @@ module/
 | --- | --- |
 | Module does not attach | Confirm the client version matches `ModuleInfo::SupportedClientVersion` and offsets in `src/core/roblox/offsets/client.hpp` match the installed client. Check emulator `emu.ini` / `emu_status.txt` and `boot.log`. |
 | `VersionGuard` failure | Update offsets for the current Roblox build and keep `SupportedClientVersion` / `SupportedClientTag` in sync with `module_info.hpp`. |
-| No `Logs.log` | Create `%APPDATA%\Orion\logs.on` before launching; logging is off by default. |
-| Script sender rejects payload | Re-read `%LOCALAPPDATA%\Orion\port.token`; stale tokens are rejected. Ensure the script is under the 8 MiB limit. |
-| `net` or `raknet` is nil | Both libraries are disabled by default. Create `%APPDATA%\Orion\net.on` or `raknet.on` and reinject/rejoin. |
-| MCP tools unavailable | Enable `mcp.on` (or Settings → General), confirm the loopback port range `38210-38229`, and use the current token from `%LOCALAPPDATA%\Orion\mcp.token`. |
-| Internal UI hotkeys do nothing | Check `%APPDATA%\Orion\internal-ui.off`; removing it restores the panel and its hotkeys on the next poll/inject. |
-| Auto-exec scripts do not run | Check `%APPDATA%\Orion\autoexec.off` and place scripts in the `Orion/autoexec` directory. |
+| No `Logs.log` | Create `%APPDATA%\Haze\logs.on` before launching; logging is off by default. |
+| Script sender rejects payload | Re-read `%LOCALAPPDATA%\Haze\port.token`; stale tokens are rejected. Ensure the script is under the 8 MiB limit. |
+| `net` or `raknet` is nil | Both libraries are disabled by default. Create `%APPDATA%\Haze\net.on` or `raknet.on` and reinject/rejoin. |
+| MCP tools unavailable | Enable `mcp.on` (or Settings → General), confirm the loopback port range `38210-38229`, and use the current token from `%LOCALAPPDATA%\Haze\mcp.token`. |
+| Internal UI hotkeys do nothing | Check `%APPDATA%\Haze\internal-ui.off`; removing it restores the panel and its hotkeys on the next poll/inject. |
+| Auto-exec scripts do not run | Check `%APPDATA%\Haze\autoexec.off` and place scripts in the `Haze/autoexec` directory. |
 | Explorer refresh appears frozen | Explorer scans are sliced and capped; a large place can temporarily show the previous snapshot while the new tree builds. Check `Logs.log` and crash dump count before treating it as a hang. |
-| Client crash | Inspect `%LOCALAPPDATA%\Orion\Crashlogs` and preserve the matching `Module.pdb` for symbolization. Do not reuse a PDB from another build. |
+| Client crash | Inspect `%LOCALAPPDATA%\Haze\Crashlogs` and preserve the matching `Module.pdb` for symbolization. Do not reuse a PDB from another build. |
 
 ---
 
 ## Security and Responsible Use
 
-- The communication listener binds only to `127.0.0.1` and requires the per-process token from `%LOCALAPPDATA%\Orion\port.token`.
+- The communication listener binds only to `127.0.0.1` and requires the per-process token from `%LOCALAPPDATA%\Haze\port.token`.
 - The MCP listener binds only to loopback and uses bearer-token authentication.
 - `SO_REUSEADDR` is intentionally omitted from the script port.
 - Script payload size, connection count, file path boundaries, feature gates and reflection property writes have explicit limits/guards.
@@ -670,4 +659,4 @@ module/
 
 ## License
 
-Orion Module is distributed under the **GNU General Public License v3.0**. See [`LICENSE`](LICENSE) for the full text. 
+Haze Module is distributed under the **GNU General Public License v3.0**. See [`LICENSE`](LICENSE) for the full text.

@@ -21,7 +21,7 @@ namespace Drawing
 {
 namespace
 {
-constexpr wchar_t kOverlayClass[] = L"OrionStreamproofOverlay";
+constexpr wchar_t kOverlayClass[] = L"HazeStreamproofOverlay";
 constexpr DWORD kWdaExcludeFromCapture = 0x00000011;
 
 std::atomic<bool> g_streamproofGlobal{false};
@@ -114,7 +114,7 @@ bool EnsureOverlay(int width, int height)
     {
         g_overlayHwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, kOverlayClass,
-            L"OrionStreamproof", WS_POPUP, 0, 0, width, height, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+            L"HazeStreamproof", WS_POPUP, 0, 0, width, height, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!g_overlayHwnd)
             return false;
         SetWindowDisplayAffinity(g_overlayHwnd, kWdaExcludeFromCapture);
@@ -424,7 +424,8 @@ void HideStreamproofOverlay()
 {
     if (g_overlayHwnd && g_shown)
     {
-        ShowWindow(g_overlayHwnd, SW_HIDE);
+        // ShowWindowAsync avoids cross-thread SendMessage stalls when ClearAll runs from Reset().
+        ShowWindowAsync(g_overlayHwnd, SW_HIDE);
         g_shown = false;
     }
 }

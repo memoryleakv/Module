@@ -7,10 +7,6 @@
 #include "core/module_info.hpp"
 #include "core/scheduler/scheduler.hpp"
 
-#include <Windows.h>
-
-#include <bcrypt.h>
-
 #include <atomic>
 #include <cstdio>
 #include <filesystem>
@@ -32,20 +28,11 @@ std::atomic<int> g_activeConnections{0};
 std::string GenerateToken()
 {
     static const char* const hex = "0123456789abcdef";
-    unsigned char raw[kTokenBytes / 2]{};
-    if (BCryptGenRandom(nullptr, raw, sizeof(raw), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
-    {
-        std::random_device device;
-        for (auto& b : raw)
-            b = static_cast<unsigned char>(device() & 0xFF);
-    }
+    std::random_device device;
     std::string token;
     token.reserve(kTokenBytes);
-    for (unsigned char b : raw)
-    {
-        token += hex[b >> 4];
-        token += hex[b & 0xF];
-    }
+    for (size_t index = 0; index < kTokenBytes; ++index)
+        token += hex[device() & 0xF];
     return token;
 }
 
@@ -56,7 +43,7 @@ void WriteTokenFile(const std::string& token)
     if (length == 0 || length >= MAX_PATH)
         return;
 
-    const std::filesystem::path path = std::filesystem::path(appdata) / L"Orion" / L"port.token";
+    const std::filesystem::path path = std::filesystem::path(appdata) / L"Haze" / L"port.token";
     if (!SecureFile::WritePrivateFileAtomic(path, token))
         LOGF("Communication", "Could not write token file");
 }

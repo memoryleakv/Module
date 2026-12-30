@@ -1,6 +1,7 @@
 #include "client/env/libs/http/http.hpp"
 
 #include "client/env/libs/http/helpers/gzip.hpp"
+#include "core/features/feature_gates.hpp"
 
 #include <chrono>
 #include <memory>
@@ -74,149 +75,20 @@ bool HasCrlf(const std::string& value)
     return value.find('\r') != std::string::npos || value.find('\n') != std::string::npos;
 }
 
-inline bool IsPrivateOrReservedIpv4(uint32_t ip)
-{
-    const uint8_t a = static_cast<uint8_t>((ip >> 24) & 0xFF);
-    const uint8_t b = static_cast<uint8_t>((ip >> 16) & 0xFF);
-    if (a == 0 || a == 10 || a == 127)
-        return true;
-    if (a == 169 && b == 254)
-        return true;
-    if (a == 172 && b >= 16 && b <= 31)
-        return true;
-    if (a == 192 && b == 168)
-        return true;
-    if (a == 100 && b >= 64 && b <= 127)
-        return true;
-    return false;
-}
-
-inline bool TryParseIpv4Token(std::string_view host, uint32_t& outIp)
-{
-    if (host.empty() || host.size() > 64)
-        return false;
-    char buf[65];
-    std::memcpy(buf, host.data(), host.size());
-    buf[host.size()] = '\0';
-    unsigned long parts[4]{};
-    int count = 0;
-    const char* cur = buf;
-    while (*cur)
-    {
-        if (count >= 4)
-            return false;
-        char* end = nullptr;
-        if (!std::isdigit(static_cast<unsigned char>(*cur)))
-            return false;
-        unsigned long val = std::strtoul(cur, &end, 0);
-        if (end == cur)
-            return false;
-        parts[count++] = val;
-        if (*end == '.')
-        {
-            cur = end + 1;
-            if (*cur == '\0')
-                return false;
-        }
-        else if (*end == '\0')
-        {
-            break;
-        }
-        else
-        {
-            return false;
-        }
-    }
-    if (count == 1)
-    {
-        outIp = static_cast<uint32_t>(parts[0]);
-        return true;
-    }
-    if (count == 4 && parts[0] <= 255 && parts[1] <= 255 && parts[2] <= 255 && parts[3] <= 255)
-    {
-        outIp = (static_cast<uint32_t>(parts[0]) << 24) | (static_cast<uint32_t>(parts[1]) << 16) |
-                (static_cast<uint32_t>(parts[2]) << 8) | static_cast<uint32_t>(parts[3]);
-        return true;
-    }
-    return false;
-}
-
-bool IsBlockedLocalOrMetadataHost(std::string_view host)
-{
-    while (!host.empty() && (host.front() == '[' || host.back() == ']' || host.back() == '.'))
-    {
-        if (host.front() == '[')
-            host.remove_prefix(1);
-        else
-            host.remove_suffix(1);
-    }
-    if (host.empty() || host.size() >= 256)
-        return false;
-    char buf[256];
-    for (size_t i = 0; i < host.size(); ++i)
-    {
-        unsigned char c = static_cast<unsigned char>(host[i]);
-        buf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c);
-    }
-    const std::string_view lower(buf, host.size());
-    if (lower == "localhost" || lower == "::" || lower == "::1" || lower == "0:0:0:0:0:0:0:1" ||
-        lower == "0:0:0:0:0:0:0:0" || lower == "metadata.google.internal" || lower == "metadata.goog")
-        return true;
-    auto endsWith = [&](std::string_view suffix)
-    {
-        return lower.size() >= suffix.size() && lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) == 0;
-    };
-    if (endsWith(".localhost") || endsWith(".local") || endsWith(".internal") || endsWith(".home.arpa"))
-        return true;
-    if (lower.compare(0, 7, "::ffff:") == 0)
-    {
-        uint32_t mappedIp = 0;
-        if (TryParseIpv4Token(lower.substr(7), mappedIp) && IsPrivateOrReservedIpv4(mappedIp))
-            return true;
-    }
-    if (lower.find(':') != std::string_view::npos)
-    {
-        if (lower.compare(0, 4, "fe80") == 0 || lower.compare(0, 2, "fc") == 0 || lower.compare(0, 2, "fd") == 0)
-            return true;
-    }
-    uint32_t ipv4 = 0;
-    if (TryParseIpv4Token(lower, ipv4))
-        return IsPrivateOrReservedIpv4(ipv4);
-    return false;
-}
-
 bool IsLuarmorUrl(const std::string& url)
 {
     const auto p = module::core::environment::c_http::parse_url(url);
     if (p.host.empty())
         return false;
+    std::string host = p.host;
+    std::transform(host.begin(), host.end(), host.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     constexpr std::string_view kDomain = "luarmor.net";
     constexpr std::string_view kSubdomain = ".luarmor.net";
-    auto eqIgnoreCase = [](std::string_view a, std::string_view b)
-    {
-        if (a.size() != b.size())
-            return false;
-        for (size_t i = 0; i < a.size(); ++i)
-        {
-            unsigned char ca = static_cast<unsigned char>(a[i]);
-            unsigned char cb = static_cast<unsigned char>(b[i]);
-            if (ca >= 'A' && ca <= 'Z')
-                ca = static_cast<unsigned char>(ca + ('a' - 'A'));
-            if (cb >= 'A' && cb <= 'Z')
-                cb = static_cast<unsigned char>(cb + ('a' - 'A'));
-            if (ca != cb)
-                return false;
-        }
+    if (host == kDomain)
         return true;
-    };
-    if (eqIgnoreCase(p.host, kDomain))
-        return true;
-    if (p.host.size() > kSubdomain.size())
-    {
-        const std::string_view tail(p.host.data() + p.host.size() - kSubdomain.size(), kSubdomain.size());
-        return eqIgnoreCase(tail, kSubdomain);
-    }
-    return false;
+    return host.size() > kSubdomain.size() &&
+           host.compare(host.size() - kSubdomain.size(), kSubdomain.size(), kSubdomain) == 0;
 }
 } // namespace
 
@@ -226,16 +98,11 @@ int module::core::environment::c_http::funcnameinc = 0;
 
 bool module::core::environment::c_http::is_url_blocked(const std::string& url)
 {
-    const auto parsed = parse_url(url);
-    if (IsBlockedLocalOrMetadataHost(parsed.host))
-        return true;
+    std::string lower = url;
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
     for (const auto& domain : blocked_domains)
-    {
-        auto it = std::search(url.begin(), url.end(), domain.begin(), domain.end(), [](unsigned char a, unsigned char b)
-                              { return std::tolower(a) == static_cast<unsigned char>(b); });
-        if (it != url.end())
+        if (lower.find(domain) != std::string::npos)
             return true;
-    }
     return false;
 }
 
@@ -316,47 +183,24 @@ module::core::environment::parsed_url_t module::core::environment::c_http::parse
         return p;
 
     p.scheme = url.substr(0, scheme_end);
-    std::transform(p.scheme.begin(), p.scheme.end(), p.scheme.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::transform(p.scheme.begin(), p.scheme.end(), p.scheme.begin(), ::tolower);
 
-    const size_t host_start = scheme_end + 3;
-    const size_t delim = url.find_first_of("/?#", host_start);
+    size_t host_start = scheme_end + 3;
+    size_t path_start = url.find('/', host_start);
     std::string host_port;
 
-    if (delim == std::string::npos)
+    if (path_start == std::string::npos)
     {
         host_port = url.substr(host_start);
         p.path = ("/");
     }
     else
     {
-        host_port = url.substr(host_start, delim - host_start);
-        const size_t frag = url.find('#', delim);
-        const std::string tail = (frag == std::string::npos) ? url.substr(delim) : url.substr(delim, frag - delim);
-        if (tail.empty())
-            p.path = ("/");
-        else if (tail[0] == '?')
-            p.path = "/" + tail;
-        else
-            p.path = tail;
+        host_port = url.substr(host_start, path_start - host_start);
+        p.path = url.substr(path_start);
     }
 
-    size_t colon = std::string::npos;
-    if (!host_port.empty() && host_port.front() == '[')
-    {
-        const size_t close_bracket = host_port.find(']');
-        if (close_bracket == std::string::npos)
-        {
-            p.host.clear();
-            return p;
-        }
-        if (close_bracket + 1 < host_port.size() && host_port[close_bracket + 1] == ':')
-            colon = close_bracket + 1;
-    }
-    else
-    {
-        colon = host_port.find(':');
-    }
+    size_t colon = host_port.find(':');
     if (colon != std::string::npos)
     {
         const std::string portText = host_port.substr(colon + 1);
@@ -551,6 +395,8 @@ module::core::environment::http_result_t module::core::environment::c_http::do_r
 
             result.success = true;
             result.status_code = status;
+            result.body = res->body;
+            result.headers = res->headers;
 
             ReleaseHttpClient(scheme_host, std::move(cli));
 
@@ -598,9 +444,6 @@ module::core::environment::http_result_t module::core::environment::c_http::do_r
                 current_url = next_url;
                 continue;
             }
-
-            result.body = std::move(res->body);
-            result.headers = std::move(res->headers);
 
             // Servers may gzip the body; decode it so scripts see plain text.
             const bool gzipEncoded = res->get_header_value("Content-Encoding") == "gzip";
@@ -794,12 +637,8 @@ static void read_game_ids(lua_State* L, std::string& job_id, std::string& place_
 
 // A repeated game:HttpGet on the same url returns the cached body, and the
 // optional NoCache argument forces a fresh request (debUNC checks both sides).
-static constexpr size_t kMaxHttpCacheEntries = 64;
-static constexpr size_t kMaxHttpCacheEntryBytes = 4 * 1024 * 1024;
-static constexpr size_t kMaxHttpCacheTotalBytes = 16 * 1024 * 1024;
 static std::mutex httpCacheMutex;
 static std::unordered_map<std::string, std::string> httpCache;
-static size_t httpCacheTotalBytes = 0;
 
 static bool http_cache_lookup(const std::string& url, std::string& out)
 {
@@ -814,34 +653,11 @@ static bool http_cache_lookup(const std::string& url, std::string& out)
 
 static void http_cache_store(const std::string& url, const std::string& body)
 {
-    if (body.size() > kMaxHttpCacheEntryBytes)
-        return;
-
     std::lock_guard<std::mutex> lock(httpCacheMutex);
-    auto existing = httpCache.find(url);
-    if (existing != httpCache.end())
-    {
-        httpCacheTotalBytes -= existing->second.size();
-        if (httpCacheTotalBytes + body.size() > kMaxHttpCacheTotalBytes)
-        {
-            httpCache.clear();
-            httpCacheTotalBytes = 0;
-        }
-        else
-        {
-            existing->second = body;
-            httpCacheTotalBytes += body.size();
-            return;
-        }
-    }
-    else if (httpCache.size() >= kMaxHttpCacheEntries || httpCacheTotalBytes + body.size() > kMaxHttpCacheTotalBytes)
-    {
+    if (httpCache.size() > 64)
         httpCache.clear();
-        httpCacheTotalBytes = 0;
-    }
 
-    httpCache.emplace(url, body);
-    httpCacheTotalBytes += body.size();
+    httpCache[url] = body;
 }
 
 static char kHttpErrorMarker = 0;
@@ -864,17 +680,19 @@ int module::core::environment::c_http::http_get_cont(lua_State* L, int status)
 
 inline int module::core::environment::c_http::http_get(lua_State* L)
 {
-    const int urlIndex = lua_isstring(L, 1) ? 1 : 2;
-    if (urlIndex == 2)
-        luaL_checkstring(L, 2);
-    size_t urlLen = 0;
-    const char* rawUrl = lua_tolstring(L, urlIndex, &urlLen);
-    std::string url(rawUrl ? rawUrl : "", rawUrl ? urlLen : 0);
-    if (url.find('\0') != std::string::npos)
+    std::string url;
+
+    if (!lua_isstring(L, 1))
     {
-        luaL_argerror(L, urlIndex, ("invalid url"));
-        return 0;
+        luaL_checkstring(L, 2);
+        url = lua_tostring(L, 2);
     }
+    else
+    {
+        url = lua_tostring(L, 1);
+    }
+
+    const int urlIndex = lua_isstring(L, 1) ? 1 : 2;
     if (url.find(("http://")) != 0 && url.find(("https://")) != 0)
     {
         luaL_argerror(L, urlIndex, ("invalid protocol (expected 'http' or 'https')"));
@@ -916,9 +734,9 @@ inline int module::core::environment::c_http::http_get(lua_State* L)
     headers.insert({("Roblox-Session-Id"), session_id_json.dump()});
     headers.insert({("Roblox-Place-Id"), place_id});
     headers.insert({("Roblox-Game-Id"), game_id});
-    headers.insert({("Exploit-Identifier"), luarmorTarget ? ("Seliware") : ModuleInfo::ExecutorName});
-    // debUNC requires every request to carry a fingerprint header matching
-    // gethwid(); the Luarmor-only extras stay behind the allowlist.
+    headers.insert({("Exploit-Identifier"),
+                    luarmorTarget ? ("Seliware")
+                                  : (FeatureGates::SpoofPotassiumEnabled() ? ("Potassium") : ModuleInfo::ExecutorName)});
     headers.insert({("Fingerprint"), get_hwid()});
     if (luarmorTarget)
     {
@@ -931,14 +749,14 @@ inline int module::core::environment::c_http::http_get(lua_State* L)
 
     return Yielding::YieldExecution(
         L,
-        [url = std::move(url), headers = std::move(headers), noCache]() mutable -> std::function<int(lua_State*)>
+        [url, headers, noCache]() -> std::function<int(lua_State*)>
         {
             LOG_TRACE("HTTP", "GET started: url=%s", url.c_str());
             auto result = std::make_shared<http_result_t>(do_request(H_GET, url, headers, ""));
             LOG_TRACE("HTTP", "GET finished: url=%s status=%d bytes=%zu error=%s", url.c_str(), result->status_code,
                       result->body.size(), result->error.c_str());
 
-            return [result = std::move(result), url = std::move(url), noCache](lua_State* L) -> int
+            return [result, url, noCache](lua_State* L) -> int
             {
                 // A failed request must not look like a successful body. Raising
                 // from this resume callback surfaces as "resume callback raised a
@@ -974,15 +792,8 @@ inline int module::core::environment::c_http::request(lua_State* L)
     if (!lua_isstring(L, -1))
         luaL_error(L, ("missing or invalid 'Url'"));
 
-    size_t urlLen = 0;
-    const char* rawUrl = lua_tolstring(L, -1, &urlLen);
-    std::string url(rawUrl ? rawUrl : "", rawUrl ? urlLen : 0);
+    std::string url = lua_tostring(L, -1);
     lua_pop(L, 1);
-    if (url.find('\0') != std::string::npos)
-    {
-        luaL_error(L, ("invalid url"));
-        return 0;
-    }
 
     if (url.find(("http://")) != 0 && url.find(("https://")) != 0)
     {
@@ -1021,12 +832,8 @@ inline int module::core::environment::c_http::request(lua_State* L)
 
             std::string key = lua_tostring(L, -2);
             std::string value = lua_tostring(L, -1);
-            if (_stricmp(key.c_str(), ("Content-Length")) == 0 || _stricmp(key.c_str(), ("Host")) == 0 ||
-                _stricmp(key.c_str(), ("Connection")) == 0 || _stricmp(key.c_str(), ("Transfer-Encoding")) == 0 ||
-                _stricmp(key.c_str(), ("Proxy-Authorization")) == 0 || _stricmp(key.c_str(), ("Keep-Alive")) == 0 ||
-                _stricmp(key.c_str(), ("Upgrade")) == 0 || _stricmp(key.c_str(), ("TE")) == 0 ||
-                _stricmp(key.c_str(), ("Trailer")) == 0)
-                luaL_error(L, ("restricted header cannot be overwritten"));
+            if (_stricmp(key.c_str(), ("Content-Length")) == 0)
+                luaL_error(L, ("'Content-Length' cannot be overwritten"));
             if (HasCrlf(key) || HasCrlf(value))
                 luaL_error(L, ("'Headers' must not contain CR or LF"));
 
@@ -1096,7 +903,11 @@ inline int module::core::environment::c_http::request(lua_State* L)
 
     const bool luarmorTarget = IsLuarmorUrl(url);
     if (!has_header(("User-Agent")))
-        headers.insert({("User-Agent"), luarmorTarget ? ("Seliware/1.0") : ModuleInfo::ExecutorUserAgent});
+        headers.insert({("User-Agent"),
+                        luarmorTarget
+                            ? ("Seliware/1.0")
+                            : (FeatureGates::SpoofPotassiumEnabled() ? ("Potassium/v2.3.0")
+                                                                     : ModuleInfo::ExecutorUserAgent)});
     if (!has_header(("Roblox-Session-Id")))
         headers.insert({("Roblox-Session-Id"), session_id_json.dump()});
     if (!has_header(("Roblox-Place-Id")))
@@ -1104,9 +915,9 @@ inline int module::core::environment::c_http::request(lua_State* L)
     if (!has_header(("Roblox-Game-Id")))
         headers.insert({("Roblox-Game-Id"), game_id});
     if (!has_header(("Exploit-Identifier")))
-        headers.insert({("Exploit-Identifier"), luarmorTarget ? ("Seliware") : ModuleInfo::ExecutorName});
-    // debUNC requires every request to carry a fingerprint header matching
-    // gethwid(); the Luarmor-only extras stay behind the allowlist.
+        headers.insert({("Exploit-Identifier"),
+                    luarmorTarget ? ("Seliware")
+                                  : (FeatureGates::SpoofPotassiumEnabled() ? ("Potassium") : ModuleInfo::ExecutorName)});
     if (!has_header(("Fingerprint")))
         headers.insert({("Fingerprint"), get_hwid()});
     if (luarmorTarget)
@@ -1197,6 +1008,10 @@ inline int module::core::environment::c_http::request(lua_State* L)
 
 inline int module::core::environment::c_http::http_post(lua_State* L)
 {
+    std::string url;
+    std::string body;
+    std::string content_type = ("application/json");
+
     int arg_offset = 0;
     if (!lua_isstring(L, 1))
     {
@@ -1204,17 +1019,8 @@ inline int module::core::environment::c_http::http_post(lua_State* L)
         luaL_checkstring(L, 2);
     }
 
-    size_t url_len = 0;
-    const char* url_ptr = lua_tolstring(L, 1 + arg_offset, &url_len);
-    std::string url(url_ptr ? url_ptr : "", url_ptr ? url_len : 0);
-    if (url.find('\0') != std::string::npos)
-    {
-        luaL_argerror(L, 1 + arg_offset, ("invalid url"));
-        return 0;
-    }
+    url = lua_tostring(L, 1 + arg_offset);
 
-    std::string body;
-    std::string content_type = ("application/json");
     if (lua_isstring(L, 2 + arg_offset))
     {
         size_t body_len = 0;
@@ -1279,27 +1085,26 @@ inline int module::core::environment::c_http::http_post(lua_State* L)
     headers.insert({("Roblox-Session-Id"), session_id_json.dump()});
     headers.insert({("Roblox-Place-Id"), place_id});
     headers.insert({("Roblox-Game-Id"), game_id});
-    headers.insert({("Exploit-Identifier"), luarmorTarget ? ("Seliware") : ModuleInfo::ExecutorName});
-    // HWID/fingerprint headers go only to the allowlisted Luarmor host path,
-    // never to an arbitrary script-chosen URL.
+    headers.insert({("Exploit-Identifier"),
+                    luarmorTarget ? ("Seliware")
+                                  : (FeatureGates::SpoofPotassiumEnabled() ? ("Potassium") : ModuleInfo::ExecutorName)});
+    headers.insert({("Fingerprint"), get_hwid()});
     if (luarmorTarget)
     {
         const std::string hwid = get_hwid();
         headers.insert({("Exploit-Guid"), hwid});
-        headers.insert({("Fingerprint"), hwid});
         headers.insert({("Seliware-Fingerprint"), hwid});
         headers.insert({("Seliware-User-Identifier"), hwid});
     }
     headers.insert({("Accept"), ("*/*")});
 
     return Yielding::YieldExecution(L,
-                                    [url = std::move(url), body = std::move(body), headers = std::move(headers),
-                                     content_type = std::move(content_type)]() mutable -> std::function<int(lua_State*)>
+                                    [url, body, headers, content_type]() -> std::function<int(lua_State*)>
                                     {
                                         auto result = std::make_shared<http_result_t>(
                                             do_request(H_POST, url, headers, body, content_type));
 
-                                        return [result = std::move(result)](lua_State* L) -> int
+                                        return [result](lua_State* L) -> int
                                         {
                                             if (!result->success)
                                             {

@@ -2,11 +2,16 @@
 
 #include "client/env/env.hpp"
 #include "client/env/libs/debug/Debug.hpp"
+#include "client/env/libs/script/script.hpp"
 #include "core/execution/execution.hpp"
 #include "core/scheduler/scheduler.hpp"
 
 #include <lapi.h>
+#include <lgc.h>
 #include <lualib.h>
+
+#include <mutex>
+#include <unordered_map>
 
 namespace Closures
 {
@@ -221,6 +226,240 @@ int restoreproto(lua_State* L)
     return 0;
 }
 
+namespace
+{
+struct SecureCallKey
+{
+    lua_State* L = nullptr;
+    int ciDepth = 0;
+
+    bool operator==(const SecureCallKey& other) const noexcept
+    {
+        return L == other.L && ciDepth == other.ciDepth;
+    }
+};
+
+struct SecureCallKeyHash
+{
+    size_t operator()(const SecureCallKey& k) const noexcept
+    {
+        const size_t h1 = std::hash<uintptr_t>{}(reinterpret_cast<uintptr_t>(k.L));
+        const size_t h2 = std::hash<int>{}(k.ciDepth);
+        return h1 ^ (h2 * 0x9e3779b97f4a7c15ULL);
+    }
+};
+
+struct SecureCallState
+{
+    int fnRef = LUA_NOREF;
+    int oldFnEnvRef = LUA_NOREF;
+    int oldThreadEnvRef = LUA_NOREF;
+};
+
+static std::mutex g_secureCallMutex;
+static std::unordered_map<SecureCallKey, SecureCallState, SecureCallKeyHash> g_secureCallStates;
+
+static void ReleaseSecureCallState(lua_State* L, SecureCallState& state)
+{
+    if (!L)
+        return;
+    if (state.fnRef > LUA_REFNIL)
+        lua_unref(L, state.fnRef);
+    if (state.oldFnEnvRef > LUA_REFNIL)
+        lua_unref(L, state.oldFnEnvRef);
+    if (state.oldThreadEnvRef > LUA_REFNIL)
+        lua_unref(L, state.oldThreadEnvRef);
+    state.fnRef = LUA_NOREF;
+    state.oldFnEnvRef = LUA_NOREF;
+    state.oldThreadEnvRef = LUA_NOREF;
+}
+
+static LuaTable* ResolveSecureCallEnv(lua_State* L, int targetIdx)
+{
+    if (lua_gettop(L) < targetIdx || lua_isnil(L, targetIdx))
+        return L->gt;
+
+    if (lua_istable(L, targetIdx))
+        return hvalue(index2addr(L, targetIdx));
+
+    if (lua_isuserdata(L, targetIdx))
+    {
+        // Try getsenv(target) first without throwing on ModuleScripts / unexecuted scripts.
+        lua_pushcfunction(L, Script::getsenv, "getsenv.secure_call");
+        lua_pushvalue(L, targetIdx);
+        if (lua_pcall(L, 1, 1, 0) == LUA_OK && lua_istable(L, -1))
+        {
+            LuaTable* env = hvalue(index2addr(L, -1));
+            lua_pop(L, 1);
+            return env;
+        }
+        lua_pop(L, 1);
+
+        // Fallback compatible with ModuleScripts / nil scripts: { script = target } with __index = renv.
+        lua_newtable(L);
+        lua_pushvalue(L, targetIdx);
+        lua_setfield(L, -2, "script");
+
+        lua_State* mainThread = (L->global && L->global->mainthread) ? L->global->mainthread : nullptr;
+        LuaTable* renv = (mainThread && mainThread->gt) ? mainThread->gt : L->gt;
+        if (renv)
+        {
+            lua_newtable(L);
+            luaC_threadbarrier(L);
+            sethvalue(L, L->top, renv);
+            incr_top(L);
+            lua_setfield(L, -2, "__index");
+            lua_setmetatable(L, -2);
+        }
+
+        LuaTable* env = hvalue(index2addr(L, -1));
+        lua_pop(L, 1);
+        return env;
+    }
+
+    luaL_argerror(L, targetIdx, "table, Instance, or nil expected");
+    return nullptr;
+}
+
+static int SecureCallContinuation(lua_State* L, int status)
+{
+    const int ciDepth = (L && L->base_ci && L->ci >= L->base_ci) ? static_cast<int>(L->ci - L->base_ci) : 0;
+    SecureCallState state;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(g_secureCallMutex);
+        auto it = g_secureCallStates.find({L, ciDepth});
+        if (it != g_secureCallStates.end())
+        {
+            state = it->second;
+            g_secureCallStates.erase(it);
+            found = true;
+        }
+    }
+
+    if (found)
+    {
+        lua_rawcheckstack(L, 3);
+        Closure* fn = nullptr;
+        if (state.fnRef > LUA_REFNIL)
+        {
+            lua_getref(L, state.fnRef);
+            if (lua_isfunction(L, -1))
+                fn = clvalue(index2addr(L, -1));
+            lua_pop(L, 1);
+        }
+
+        LuaTable* oldFnEnv = nullptr;
+        if (state.oldFnEnvRef > LUA_REFNIL)
+        {
+            lua_getref(L, state.oldFnEnvRef);
+            if (lua_istable(L, -1))
+                oldFnEnv = hvalue(index2addr(L, -1));
+            lua_pop(L, 1);
+        }
+
+        LuaTable* oldThreadEnv = nullptr;
+        if (state.oldThreadEnvRef > LUA_REFNIL)
+        {
+            lua_getref(L, state.oldThreadEnvRef);
+            if (lua_istable(L, -1))
+                oldThreadEnv = hvalue(index2addr(L, -1));
+            lua_pop(L, 1);
+        }
+
+        if (fn && oldFnEnv)
+        {
+            fn->env = oldFnEnv;
+            luaC_objbarrier(L, fn, oldFnEnv);
+        }
+        if (oldThreadEnv)
+        {
+            L->gt = oldThreadEnv;
+            luaC_threadbarrier(L);
+        }
+
+        ReleaseSecureCallState(L, state);
+    }
+
+    if (status != LUA_OK)
+        lua_error(L);
+
+    return lua_gettop(L);
+}
+} // namespace
+
+void ClearSecureCallStates()
+{
+    std::lock_guard<std::mutex> lock(g_secureCallMutex);
+    g_secureCallStates.clear();
+}
+
+int secure_call(lua_State* L)
+{
+    luaL_checktype(L, 1, LUA_TFUNCTION);
+    Closure* fn = clvalue(index2addr(L, 1));
+    LuaTable* targetEnv = ResolveSecureCallEnv(L, 2);
+
+    const int ciDepth = (L && L->base_ci && L->ci >= L->base_ci) ? static_cast<int>(L->ci - L->base_ci) : 0;
+
+    SecureCallState state;
+    lua_rawcheckstack(L, 3);
+    luaC_threadbarrier(L);
+
+    setclvalue(L, L->top, fn);
+    incr_top(L);
+    state.fnRef = lua_ref(L, -1);
+    lua_pop(L, 1);
+
+    if (fn->env)
+    {
+        sethvalue(L, L->top, fn->env);
+        incr_top(L);
+        state.oldFnEnvRef = lua_ref(L, -1);
+        lua_pop(L, 1);
+    }
+    if (L->gt)
+    {
+        sethvalue(L, L->top, L->gt);
+        incr_top(L);
+        state.oldThreadEnvRef = lua_ref(L, -1);
+        lua_pop(L, 1);
+    }
+
+    if (lua_gettop(L) >= 2)
+        lua_remove(L, 2);
+
+    if (targetEnv)
+    {
+        fn->env = targetEnv;
+        luaC_objbarrier(L, fn, targetEnv);
+        L->gt = targetEnv;
+        luaC_threadbarrier(L);
+    }
+
+    SecureCallState previous;
+    bool hadPrevious = false;
+    {
+        std::lock_guard<std::mutex> lock(g_secureCallMutex);
+        auto it = g_secureCallStates.find({L, ciDepth});
+        if (it != g_secureCallStates.end())
+        {
+            previous = it->second;
+            hadPrevious = true;
+            it->second = state;
+        }
+        else
+        {
+            g_secureCallStates.emplace(SecureCallKey{L, ciDepth}, state);
+        }
+    }
+    if (hadPrevious)
+        ReleaseSecureCallState(L, previous);
+
+    const int nargs = lua_gettop(L) - 1;
+    return lua_pcallyieldable(L, nargs, LUA_MULTRET, 0);
+}
+
 void register_lib(lua_State* L)
 {
     funcnameinc = 0;
@@ -239,16 +478,12 @@ void register_lib(lua_State* L)
     Environment->make_global(L, "replaceclosure", Closures::hookfunction, funcnameinc++);
     Environment->make_global(L, "newcclosure", Closures::newcclosure, funcnameinc++);
     Environment->make_global(L, "newlclosure", Closures::newlclosure, funcnameinc++);
-    Environment->make_global(L, "wrapclosure", Closures::newcclosure, funcnameinc++);
     Environment->make_global(L, "isnewcclosure", Closures::isnewcclosure, funcnameinc++);
     Environment->make_global(L, "iscustomcclosure", Closures::isnewcclosure, funcnameinc++);
     Environment->make_global(L, "getwrappedoriginal", Closures::getwrappedoriginal, funcnameinc++);
     Environment->make_global(L, "restorefunction", Closures::restorefunction, funcnameinc++);
     Environment->make_global(L, "restorefunc", Closures::restorefunction, funcnameinc++);
     Environment->make_global(L, "isfunctionhooked", Closures::isfunctionhooked, funcnameinc++);
-    Environment->make_global(L, "isfunctionprotected", Closures::isfunctionprotected, funcnameinc++);
-    Environment->make_global(L, "is_function_protected", Closures::isfunctionprotected, funcnameinc++);
-    Environment->make_global(L, "isprotectedfunction", Closures::isfunctionprotected, funcnameinc++);
     Environment->make_global(L, "hookproto", Closures::hookproto, funcnameinc++);
     Environment->make_global(L, "restoreproto", Closures::restoreproto, funcnameinc++);
     Environment->make_global(L, "isprotohooked", Closures::isprotohooked, funcnameinc++);
@@ -271,10 +506,20 @@ void register_lib(lua_State* L)
     Environment->make_global(L, "sethiddenstack", Closures::setstackhidden, funcnameinc++);
     Environment->make_global(L, "set_stack_hidden", Closures::setstackhidden, funcnameinc++);
     Environment->make_global(L, "ishiddenstack", Closures::ishiddenstack, funcnameinc++);
-    Environment->make_global(L, "ishidden", Closures::ishiddenstack, funcnameinc++);
     Environment->make_global(L, "isstackhidden", Closures::ishiddenstack, funcnameinc++);
     Environment->make_global(L, "is_stack_hidden", Closures::ishiddenstack, funcnameinc++);
     Environment->make_global(L, "setname", Closures::setname, funcnameinc++);
+    const auto pushSecureCall = [&](const char* globalName)
+    {
+        lua_pushcclosurek(L, Closures::secure_call, globalName, 0, SecureCallContinuation);
+        lua_newtable(L);
+        lua_setfenv(L, -2);
+        Environment->TrackClosure(clvalue(index2addr(L, -1)));
+        lua_setglobal(L, globalName);
+        funcnameinc++;
+    };
+    pushSecureCall("secure_call");
+    pushSecureCall("securecall");
 
     // detection fix: Function Environment[3] Metamethods - DIRECT reads
     // getfenv of the frame at debug.info(2, "f") in the xpcall message

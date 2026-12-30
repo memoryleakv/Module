@@ -2,18 +2,18 @@
 
 #include "core/roblox/security/xorstr.hpp"
 
-#ifndef ORION_VERSION
-#define ORION_VERSION "1.8.23"
+#ifndef HAZE_VERSION
+#define HAZE_VERSION "1.0.0"
 #endif
 
 namespace ModuleInfo
 {
 // Executor & branding identity
-inline const char* ExecutorName = XORSTR_STATIC("Orion");
-inline constexpr const wchar_t* ExecutorNameW = L"Orion";
-inline const char* BrandTitle = XORSTR_STATIC("ORION");
-inline constexpr const char* Version = ORION_VERSION;
-inline constexpr const char* VersionLabel = "v" ORION_VERSION;
+inline const char* ExecutorName = XORSTR_STATIC("Haze");
+inline constexpr const wchar_t* ExecutorNameW = L"Haze";
+inline const char* BrandTitle = XORSTR_STATIC("HAZE");
+inline constexpr const char* Version = HAZE_VERSION;
+inline constexpr const char* VersionLabel = "v" HAZE_VERSION;
 
 // Roblox client this offset set was dumped against (see offsets/client.hpp).
 // VersionGuard compares RobloxPlayerBeta.exe's file version against this value
@@ -27,21 +27,21 @@ inline constexpr const wchar_t* ModuleFileNameW = L"Module.dll";
 inline constexpr const char* ChecksumsAssetName = "SHA256SUMS.txt";
 
 // Auto-update configuration
-inline const char* RepoSlug = XORSTR_STATIC("llevel/dihh");
-inline const char* AutoUpdateUrl = XORSTR_STATIC("https://api.github.com/repos/llevel/dihh/releases/latest");
-inline const char* UpdaterUserAgent = XORSTR_STATIC("Orion-Updater");
+inline const char* RepoSlug = XORSTR_STATIC("HazeExecutor/Haze");
+inline const char* AutoUpdateUrl = XORSTR_STATIC("https://api.github.com/repos/HazeExecutor/Haze/releases/latest");
+inline const char* UpdaterUserAgent = XORSTR_STATIC("Haze-Updater");
 
 // HTTP identity headers
-inline const char* ExecutorUserAgent = XORSTR_STATIC("Orion/1.0");
-inline const char* FingerprintHeader = XORSTR_STATIC("Orion-Fingerprint");
-inline const char* UserIdentifierHeader = XORSTR_STATIC("Orion-User-Identifier");
+inline const char* ExecutorUserAgent = XORSTR_STATIC("Haze/1.0");
+inline const char* FingerprintHeader = XORSTR_STATIC("Haze-Fingerprint");
+inline const char* UserIdentifierHeader = XORSTR_STATIC("Haze-User-Identifier");
 
 // Local services & endpoints
 inline constexpr const char* CommHost = "127.0.0.1";
 inline constexpr const char* CommPort = "6969";
 
 // Environment & paths
-inline const char* HiddenGuiName = XORSTR_STATIC("OrionHiddenGui");
-inline constexpr const char* WorkspaceSubdir = "workspace";
-inline constexpr const char* AutoExecSubdir = "autoexec";
+inline const char* HiddenGuiName = XORSTR_STATIC("HazeHiddenGui");
+inline constexpr const char* WorkspaceSubdir = "Workspace";
+inline constexpr const char* AutoExecSubdir = "Autoexec";
 } // namespace ModuleInfo

@@ -2,10 +2,13 @@
 
 #include "client/env/env.hpp"
 #include "client/env/hooks/hooks.hpp"
+#include "client/env/libs/bit/bit.hpp"
 #include "client/env/libs/cache/cache.hpp"
 #include "client/env/libs/closures/closures.hpp"
 #include "client/env/libs/crypt/crypt.hpp"
 #include "client/env/libs/debug/debug.hpp"
+#include "client/env/libs/drawing/drawing.hpp"
+#include "client/env/libs/drawing/helpers/immediate.hpp"
 #include "client/env/libs/file_dialog/file_dialog.hpp"
 #include "client/env/libs/filesystem/filesystem.hpp"
 #include "client/env/libs/http/http.hpp"
@@ -14,6 +17,7 @@
 #include "client/env/libs/lua_state_proxy/lua_state_proxy.hpp"
 #include "client/env/libs/metatable/metatable.hpp"
 #include "client/env/libs/misc/misc.hpp"
+#include "client/env/libs/oth/oth.hpp"
 #include "client/env/libs/reflection/reflection.hpp"
 #include "client/env/libs/regex/regex.hpp"
 #include "client/env/libs/script/script.hpp"
@@ -21,6 +25,7 @@
 #include "client/env/libs/websocket/websocket.hpp"
 #include "core/embed/embedded_scripts.hpp"
 #include "core/execution/execution.hpp"
+#include "core/features/feature_gates.hpp"
 #include "core/globals.hpp"
 #include "core/roblox/offsets/update.hpp"
 #include "core/scheduler/scheduler.hpp"
@@ -29,6 +34,7 @@
 
 #include <lapi.h>
 #include <lgc.h>
+#include <lmem.h>
 #include <lobject.h>
 #include <lstate.h>
 #include <lualib.h>
@@ -67,13 +73,7 @@ static inline bool signal_safe_read(const void* address, void* output, size_t si
 {
     if (!address || !output || !size)
         return false;
-    MEMORY_BASIC_INFORMATION info{};
-    if (!VirtualQuery(address, &info, sizeof(info)) || info.State != MEM_COMMIT ||
-        (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
-        return false;
-    const uintptr_t start = reinterpret_cast<uintptr_t>(address);
-    const uintptr_t end = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
-    if (start + size < start || start + size > end)
+    if (!Reflection::can_read(reinterpret_cast<uintptr_t>(address), size))
         return false;
     __try
     {
@@ -163,77 +163,191 @@ int get_current_actor(lua_State* L)
     return 1;
 }
 
+bool CheckMemory(uintptr_t address);
+static bool GetValidatedInstance(lua_State* L, int idx, uintptr_t& outPtr, std::string* outClass);
+
+namespace
+{
+struct ActorDescCache
+{
+    struct Slot
+    {
+        uintptr_t desc = 0;
+        bool isActor = false;
+    };
+    static constexpr size_t kSlots = 512;
+    Slot slots[kSlots]{};
+
+    bool isActorInstance(uintptr_t instPtr) noexcept
+    {
+        if (!CheckMemory(instPtr))
+            return false;
+        uintptr_t desc = 0;
+        if (!Reflection::read_instance_class_descriptor(instPtr, desc))
+            return false;
+        const size_t base = (desc ^ (desc >> 12)) & (kSlots - 1);
+        for (size_t probe = 0; probe < 8; ++probe)
+        {
+            Slot& slot = slots[(base + probe) & (kSlots - 1)];
+            if (slot.desc == desc)
+                return slot.isActor;
+            if (slot.desc == 0)
+            {
+                char clsBuf[64]{};
+                const bool isActor = Reflection::read_class_descriptor_name(desc, clsBuf, sizeof(clsBuf)) &&
+                                     strcmp(clsBuf, "Actor") == 0;
+                slot.desc = desc;
+                slot.isActor = isActor;
+                return isActor;
+            }
+        }
+        char clsBuf[64]{};
+        return Reflection::read_class_descriptor_name(desc, clsBuf, sizeof(clsBuf)) &&
+               strcmp(clsBuf, "Actor") == 0;
+    }
+};
+} // namespace
+
 int getactors(lua_State* L)
 {
     lua_newtable(L);
-    int resultIdx = lua_gettop(L);
+    const int resultIdx = lua_gettop(L);
     int index = 0;
+    std::unordered_set<uintptr_t> seen;
+    ActorDescCache descCache;
 
+    int instanceTag = -1;
     lua_getglobal(L, "game");
-    if (lua_isnil(L, -1))
+    if (lua_isuserdata(L, -1))
+        instanceTag = lua_userdatatag(L, -1);
+    lua_pop(L, 1);
+
+    const auto appendValidatedTop = [&](bool checkClass)
     {
+        uintptr_t ptr = 0;
+        std::string cls;
+        if (GetValidatedInstance(L, -1, ptr, checkClass ? &cls : nullptr) && (!checkClass || cls == "Actor") &&
+            seen.insert(ptr).second)
+        {
+            lua_pushinteger(L, ++index);
+            lua_insert(L, -2);
+            lua_settable(L, resultIdx);
+            return;
+        }
         lua_pop(L, 1);
-        return 1;
-    }
+    };
 
-    lua_getfield(L, -1, "GetDescendants");
-    if (!lua_isfunction(L, -1))
+    // 1. Live DataModel descendants walk (pre-filtered by Instance tag + cached ClassDescriptor).
+    const int descTop = lua_gettop(L);
+    lua_getglobal(L, "game");
+    if (!lua_isnil(L, -1))
     {
-        lua_pop(L, 2);
-        return 1;
-    }
-
-    lua_pushvalue(L, -2);
-    if (lua_pcall(L, 1, 1, 0) != LUA_OK)
-    {
-        lua_pop(L, 2);
-        return 1;
-    }
-    if (!lua_istable(L, -1))
-    {
-        lua_pop(L, 2);
-        return 1;
-    }
-
-    int len = (int)lua_objlen(L, -1);
-    for (int i = 1; i <= len; i++)
-    {
-        lua_rawgeti(L, -1, i);
-        if (lua_isuserdata(L, -1))
+        lua_getfield(L, -1, "GetDescendants");
+        if (lua_isfunction(L, -1))
         {
-            lua_getfield(L, -1, "ClassName");
-            if (lua_isstring(L, -1) && strcmp(lua_tostring(L, -1), "Actor") == 0)
+            lua_pushvalue(L, -2);
+            if (lua_pcall(L, 1, 1, 0) == LUA_OK && lua_istable(L, -1))
             {
-                lua_pop(L, 1);
-                lua_pushinteger(L, ++index);
-                lua_insert(L, -2);
-                lua_settable(L, resultIdx);
-            }
-            else
-            {
-                lua_pop(L, 2);
+                const int len = static_cast<int>(lua_objlen(L, -1));
+                for (int i = 1; i <= len; ++i)
+                {
+                    lua_rawgeti(L, -1, i);
+                    if (instanceTag >= 0 && lua_isuserdata(L, -1) && lua_userdatatag(L, -1) == instanceTag &&
+                        lua_objlen(L, -1) >= sizeof(uintptr_t))
+                    {
+                        uintptr_t fastPtr = 0;
+                        if (!signal_safe_read(lua_touserdata(L, -1), &fastPtr, sizeof(fastPtr)) || !fastPtr ||
+                            seen.contains(fastPtr) || !descCache.isActorInstance(fastPtr))
+                        {
+                            lua_pop(L, 1);
+                            continue;
+                        }
+                    }
+                    appendValidatedTop(true);
+                }
             }
         }
-        else
+    }
+    lua_settop(L, descTop);
+
+    // 2. GC userdata walk to recover nil-parented / destroyed Actor references held in Lua.
+    if (L->global)
+    {
+        const size_t prevThreshold = L->global->GCthreshold;
+        L->global->GCthreshold = SIZE_MAX;
+
+        struct ActorGcScanCtx
         {
-            lua_pop(L, 1);
+            lua_State* L = nullptr;
+            int tableIdx = 0;
+            int count = 0;
+            int instanceTag = -1;
+            const std::unordered_set<uintptr_t>* seen = nullptr;
+            ActorDescCache* descCache = nullptr;
+        };
+
+        lua_newtable(L);
+        ActorGcScanCtx scanCtx{L, lua_gettop(L), 0, instanceTag, &seen, &descCache};
+        luaM_visitgco(
+            L, &scanCtx,
+            [](void* rawCtx, lua_Page*, GCObject* gcObj) -> bool
+            {
+                auto* ctx = static_cast<ActorGcScanCtx*>(rawCtx);
+                if (gcObj->gch.tt != LUA_TUSERDATA)
+                    return false;
+                Udata* ud = reinterpret_cast<Udata*>(gcObj);
+                if (ud->len < sizeof(uintptr_t))
+                    return false;
+                if (ctx->instanceTag >= 0 && ud->tag != ctx->instanceTag)
+                    return false;
+                uintptr_t ptr = 0;
+                if (!signal_safe_read(ud->data, &ptr, sizeof(ptr)) || !ptr)
+                    return false;
+                if (ctx->seen->contains(ptr) || !ctx->descCache->isActorInstance(ptr))
+                    return false;
+                lua_rawcheckstack(ctx->L, 2);
+                ctx->L->top->value.gc = gcObj;
+                ctx->L->top->tt = LUA_TUSERDATA;
+                incr_top(ctx->L);
+                lua_rawseti(ctx->L, ctx->tableIdx, ++ctx->count);
+                return false;
+            });
+        L->global->GCthreshold = prevThreshold;
+
+        for (int i = 1; i <= scanCtx.count; ++i)
+        {
+            lua_rawgeti(L, scanCtx.tableIdx, i);
+            appendValidatedTop(true);
+        }
+        lua_settop(L, descTop);
+    }
+
+    // 3. Cached Actor instances recorded from running Actor states.
+    std::vector<uintptr_t> knownPtrs;
+    {
+        std::lock_guard<std::mutex> lock(g_actorMapMutex);
+        knownPtrs.reserve(g_actorStateByPtr.size());
+        for (const auto& kv : g_actorStateByPtr)
+        {
+            if (kv.first && !seen.contains(kv.first))
+                knownPtrs.push_back(kv.first);
         }
     }
-    lua_pop(L, 2);
+    for (uintptr_t actorPtr : knownPtrs)
+    {
+        if (seen.contains(actorPtr))
+            continue;
+        if (PushActorInstance(L, actorPtr))
+            appendValidatedTop(true);
+    }
+
+    lua_settop(L, resultIdx);
     return 1;
 }
 
 bool CheckMemory(uintptr_t address)
 {
-    if (address < 0x10000 || address > 0x7FFFFFFFFFFF)
-        return false;
-
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(reinterpret_cast<void*>(address), &mbi, sizeof(mbi)) == 0)
-        return false;
-    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
-        return false;
-    return true;
+    return address <= 0x7FFFFFFFFFFFULL && Reflection::can_read(address, 1);
 }
 
 // Validates that idx is a real Instance userdata before any raw pointer read.
@@ -461,53 +575,115 @@ int run_on_actor(lua_State* L)
     luaL_sandboxthread(NL);
     lua_settop(NL, 0);
 
-    lua_newtable(NL);
-    lua_setglobal(NL, "_G");
-    lua_newtable(NL);
-    lua_setglobal(NL, "shared");
-    using namespace module::core::environment;
-
-    http.register_lib(NL);
-    Crypt::register_lib(NL);
-    Input::register_lib(NL);
-    Debug::register_lib(NL);
-    Cache::register_lib(NL);
-    Signals::register_lib(NL);
-    Script::register_lib(NL);
-    Closures::register_lib(NL);
-    Instance::register_lib(NL);
-    Websocket::register_lib(NL);
-    Metatable::register_lib(NL);
-    Filesystem::register_lib(NL);
-    Reflection::register_lib(NL);
-    Miscellaneous::register_lib(NL);
-    Regex::register_lib(NL);
-    FileDialog::register_lib(NL);
-    Actor::register_lib(NL);
-    initialize_hooks(NL);
-
+    int cachedEnvRef = LUA_NOREF;
     {
-        // Keep the sandboxed executor environment so LuaStateProxy:Execute
-        // can run source with the same globals on this actor's state.
-        lua_pushvalue(NL, LUA_GLOBALSINDEX);
-        const int envRef = lua_ref(NL, -1);
-        lua_pop(NL, 1);
-        int previousRef = LUA_NOREF;
+        std::lock_guard<std::mutex> lock(g_actorMapMutex);
+        auto it = g_actorExecEnvRefs.find(ActorState->global);
+        if (it != g_actorExecEnvRefs.end() && it->second > LUA_REFNIL)
+            cachedEnvRef = it->second;
+    }
+
+    if (cachedEnvRef > LUA_REFNIL)
+    {
+        lua_getref(NL, cachedEnvRef);
+        if (lua_istable(NL, -1))
+            lua_replace(NL, LUA_GLOBALSINDEX);
+        else
+            lua_pop(NL, 1);
+    }
+    else
+    {
+        Environment->ClearFastPaths(NL);
+
+        lua_newtable(NL);
+        lua_setglobal(NL, "_G");
+        lua_newtable(NL);
+        lua_setglobal(NL, "shared");
+        using namespace module::core::environment;
+
+        http.register_lib(NL);
+        Crypt::register_lib(NL);
+        ::Bit::register_lib(NL);
+        Input::register_lib(NL);
+        Debug::register_lib(NL);
+        Cache::register_lib(NL);
+        Signals::register_lib(NL);
+        Script::register_lib(NL);
+        ::Drawing::register_lib(NL);
+        ::DrawingImmediate::register_lib(NL);
+        Closures::register_lib(NL);
+        Instance::register_lib(NL);
+        Websocket::register_lib(NL);
+        Metatable::register_lib(NL);
+        Filesystem::register_lib(NL);
+        Reflection::register_lib(NL);
+        Miscellaneous::register_lib(NL);
+        Regex::register_lib(NL);
+        FileDialog::register_lib(NL);
+        if (FeatureGates::OthEnabled())
+            ::Oth::register_lib(NL);
+        Actor::register_lib(NL);
+        initialize_hooks(NL);
+        Closures::ensure_debug_info_hook(NL);
+        Closures::ensure_debug_traceback_hook(NL);
+        Closures::ensure_error_hook(NL);
+        Closures::ensure_fenv_globals(NL);
+        task_scheduler::InstallScopedRequire(NL);
+        Environment->ImportClientGlobals(NL, ActorState->gt);
+        Environment->RegisterAliases(NL);
+
+        const EmbeddedScripts::Id bootstrapScripts[] = {
+            EmbeddedScripts::Id::EnvSignal,
+            EmbeddedScripts::Id::EnvWebsocket,
+            EmbeddedScripts::Id::EnvTimeFilter,
+            EmbeddedScripts::Id::EnvJson,
+        };
+        for (EmbeddedScripts::Id scriptId : bootstrapScripts)
         {
-            std::lock_guard<std::mutex> lock(g_actorMapMutex);
-            auto it = g_actorExecEnvRefs.find(ActorState->global);
-            if (it != g_actorExecEnvRefs.end())
+            const std::string& src = EmbeddedScripts::Get(scriptId);
+            if (src.empty())
+                continue;
+            const std::string bc = Execution::CompileScript(src);
+            if (luau_load(NL, "=actor_init", bc.data(), bc.size(), 0) == LUA_OK)
             {
-                previousRef = it->second;
-                it->second = envRef;
+                if (Closure* cl = clvalue(luaA_toobject(NL, -1)))
+                {
+                    if (cl->l.p)
+                        task_scheduler::SetProtoCapabilities(cl->l.p, &MaxCapabilities);
+                }
+                if (lua_pcall(NL, 0, 0, 0) != LUA_OK)
+                    lua_pop(NL, 1);
             }
             else
             {
-                g_actorExecEnvRefs.emplace(ActorState->global, envRef);
+                lua_pop(NL, 1);
             }
         }
-        if (previousRef > LUA_REFNIL)
-            lua_unref(ActorState, previousRef);
+        lua_settop(NL, 0);
+
+        {
+            // Keep the sandboxed executor environment so LuaStateProxy:Execute
+            // and subsequent run_on_actor calls share this actor's executor globals.
+            lua_pushvalue(NL, LUA_GLOBALSINDEX);
+            const int envRef = lua_ref(NL, -1);
+            lua_pop(NL, 1);
+            int previousRef = LUA_NOREF;
+            {
+                std::lock_guard<std::mutex> lock(g_actorMapMutex);
+                auto it = g_actorExecEnvRefs.find(ActorState->global);
+                if (it != g_actorExecEnvRefs.end())
+                {
+                    previousRef = it->second;
+                    it->second = envRef;
+                }
+                else
+                {
+                    g_actorExecEnvRefs.emplace(ActorState->global, envRef);
+                }
+            }
+            if (previousRef > LUA_REFNIL)
+                lua_unref(ActorState, previousRef);
+        }
     }
 
     // Inject isparallel Lua wrapper (overrides C-level with coroutine-aware version)
@@ -1418,8 +1594,7 @@ int runonthread(lua_State* L)
     size_t codeLen = 0;
     const char* code = luaL_checklstring(L, 2, &codeLen);
 
-    if (!targetL || !CheckMemory(reinterpret_cast<uintptr_t>(targetL)) || targetL->tt != LUA_TTHREAD || targetL == L ||
-        targetL->global != L->global)
+    if (!targetL || !CheckMemory(reinterpret_cast<uintptr_t>(targetL)) || targetL->tt != LUA_TTHREAD)
         luaL_argerror(L, 1, "invalid thread");
 
     std::string bytecode = Execution::CompileScript(std::string(code, codeLen));
@@ -1469,8 +1644,6 @@ void register_lib(lua_State* L)
     Environment->make_global(L, "getcurrentactor", Actor::get_current_actor, funcnameinc++);
     Environment->make_global(L, "getactorthreads", Actor::getactorthreads, funcnameinc++);
     Environment->make_global(L, "getactorfromthread", Actor::getactorfromthread, funcnameinc++);
-    Environment->make_global(L, "getactorfromstate", Actor::getactorfromthread, funcnameinc++);
-    Environment->make_global(L, "get_actor_from_state", Actor::getactorfromthread, funcnameinc++);
     Environment->make_global(L, "getdeletedactors", Actor::getdeletedactors, funcnameinc++);
     Environment->make_global(L, "get_deleted_actors", Actor::getdeletedactors, funcnameinc++);
     Environment->make_global(L, "runonthread", Actor::runonthread, funcnameinc++);
@@ -1485,16 +1658,12 @@ void register_lib(lua_State* L)
     Environment->make_global(L, "getcommchannel", Actor::get_comm_channel, funcnameinc++);
 }
 
-void ResetLibraryState()
+void ResetLibraryState(bool releaseLuaRefs)
 {
-    // During a DataModel reset Shared::ExploitThread/RobloxState are already
-    // cleared and the old Lua state may be freed; just drop the maps instead
-    // of calling lua_unref() through a stale owner pointer.
-    const bool releaseRefs = Shared::ExploitThread != nullptr || Shared::RobloxState != nullptr;
     std::vector<std::pair<lua_State*, int>> envRefsToDispose;
     {
         std::lock_guard<std::mutex> lock(g_actorMapMutex);
-        if (releaseRefs)
+        if (releaseLuaRefs)
         {
             envRefsToDispose.reserve(g_actorExecEnvRefs.size());
             for (const auto& kv : g_actorExecEnvRefs)
@@ -1518,8 +1687,11 @@ void ResetLibraryState()
         g_actorStateByPtr.clear();
         g_actorExecEnvRefs.clear();
     }
-    for (const auto& entry : envRefsToDispose)
-        lua_unref(entry.first, entry.second);
+    if (releaseLuaRefs)
+    {
+        for (const auto& entry : envRefsToDispose)
+            lua_unref(entry.first, entry.second);
+    }
     {
         std::lock_guard<std::mutex> lock(commMutex);
         commIdToData.clear();

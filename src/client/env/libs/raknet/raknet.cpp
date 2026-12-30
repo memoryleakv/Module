@@ -780,7 +780,7 @@ void* __fastcall rakpeerReceiveHook(int64_t* _this)
 }
 void InitializeHook(uintptr_t Peer)
 {
-    if (hooked || !Peer || !CheckMemory(Peer) || !CheckMemory(Peer + Offsets::Raknet::RakPeer))
+    if (hooked || !Peer || !CheckMemory(Peer + 0x300))
         return;
     const uintptr_t expectedVtable = ClientOffsets::RakNet::PeerVTable;
     uintptr_t RakPeer = *reinterpret_cast<uintptr_t*>(Peer + Offsets::Raknet::RakPeer);
@@ -796,8 +796,6 @@ void InitializeHook(uintptr_t Peer)
     {
         for (uintptr_t off = 0x100; off <= 0x300; off += 8)
         {
-            if (!CheckMemory(Peer + off))
-                break;
             uintptr_t cand = *reinterpret_cast<uintptr_t*>(Peer + off);
             if (hasExpectedVtable(cand))
             {
@@ -2068,6 +2066,8 @@ void ResetHook(bool restoreEngineVtables)
     original_vftable_saved = nullptr;
     hooked = false;
     RakPeer_instance = 0;
+    original_raknet_send = nullptr;
+    original_raknet_receive = nullptr;
     if (RbxConn_instance && rbxconn_orig_vftable && CheckMemory(RbxConn_instance) &&
         (restoreEngineVtables || VtablePointsTo(RbxConn_instance, rbxconn_new_vftable)))
     {
@@ -2294,7 +2294,6 @@ int raknet_is_enabled(lua_State* L)
 
 void register_lib(lua_State* L)
 {
-    const int entryTop = lua_gettop(L);
     if (!FeatureGates::RaknetEnabled())
     {
         // Real compatibility: RakNet stays as a table with is_enabled=false and
@@ -2307,7 +2306,6 @@ void register_lib(lua_State* L)
         lua_pushvalue(L, -1);
         lua_setglobal(L, ("RakNet"));
         lua_setglobal(L, ("raknet"));
-        lua_settop(L, entryTop);
         return;
     }
     g_hookLua = L;
@@ -2418,6 +2416,5 @@ void register_lib(lua_State* L)
     Environment->make_global(L, ("remove_send_hook"), Raknet::raknet_remove_send_hook, funcnameinc++);
     Environment->make_global(L, ("add_receive_hook"), Raknet::raknet_add_receive_hook, funcnameinc++);
     Environment->make_global(L, ("remove_receive_hook"), Raknet::raknet_remove_receive_hook, funcnameinc++);
-    lua_settop(L, entryTop);
 }
 } // namespace Raknet

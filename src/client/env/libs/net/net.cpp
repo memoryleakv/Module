@@ -358,7 +358,7 @@ void fire_signal(lua_State* L, int signalRef, const uint8_t* data, uint32_t size
 void require_enabled(lua_State* L)
 {
     if (!g_enabled.load(std::memory_order_acquire))
-        luaL_error(L, "net library is not enabled (create %%APPDATA%%\\Orion\\net.on and rejoin)");
+        luaL_error(L, "net library is not enabled (create %%APPDATA%%\\Haze\\net.on and rejoin)");
 }
 
 int net_is_available(lua_State* L)
@@ -453,7 +453,6 @@ void ResetLibraryState(lua_State* L)
 
 void register_lib(lua_State* L)
 {
-    const int entryTop = lua_gettop(L);
     ResetLibraryState(L);
     g_lua = L;
     const bool enabled = FeatureGates::NetEnabled();
@@ -504,7 +503,6 @@ void register_lib(lua_State* L)
     lua_setfield(L, -2, "__index");
     lua_setmetatable(L, netIdx);
     lua_setglobal(L, "net");
-    lua_settop(L, entryTop);
 }
 
 } // namespace Net

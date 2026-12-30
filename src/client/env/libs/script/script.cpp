@@ -27,6 +27,7 @@
 
 #include "client/env/libs/closures/closures.hpp"
 #include "client/env/libs/crypt/crypt.hpp"
+#include "client/env/libs/reflection/reflection.hpp"
 #include "client/env/yielding/yielding.hpp"
 #include "core/globals.hpp"
 #include "core/roblox/offsets/update.hpp"
@@ -71,23 +72,7 @@ namespace HelperFuncs
 {
 __forceinline bool CheckMemory(uintptr_t address)
 {
-    if (address < 0x10000 || address > 0x7FFFFFFFFFFF)
-    {
-        return false;
-    }
-
-    MEMORY_BASIC_INFORMATION mbi;
-    if (VirtualQuery(reinterpret_cast<void*>(address), &mbi, sizeof(mbi)) == 0)
-    {
-        return false;
-    }
-
-    if (mbi.Protect & PAGE_NOACCESS || mbi.State != MEM_COMMIT)
-    {
-        return false;
-    }
-
-    return true;
+    return address <= 0x7FFFFFFFFFFFULL && Reflection::can_read(address, 1);
 }
 } // namespace HelperFuncs
 
@@ -193,23 +178,7 @@ namespace Util
 {
 inline bool CheckMemory(uintptr_t address)
 {
-    if (address < 0x10000 || address > 0x7FFFFFFFFFFF)
-    {
-        return false;
-    }
-
-    MEMORY_BASIC_INFORMATION mbi;
-    if (VirtualQuery(reinterpret_cast<void*>(address), &mbi, sizeof(mbi)) == 0)
-    {
-        return false;
-    }
-
-    if (mbi.Protect & PAGE_NOACCESS || mbi.State != MEM_COMMIT)
-    {
-        return false;
-    }
-
-    return true;
+    return address <= 0x7FFFFFFFFFFFULL && Reflection::can_read(address, 1);
 }
 } // namespace Util
 
@@ -626,28 +595,6 @@ static bool IsModuleScriptLoaded(uintptr_t scriptAddr) noexcept
     return false;
 }
 
-struct GCPauseGuard
-{
-    global_State* g = nullptr;
-    size_t saved = 0;
-    explicit GCPauseGuard(lua_State* L)
-    {
-        if (L && L->global)
-        {
-            g = L->global;
-            saved = g->GCthreshold;
-            g->GCthreshold = SIZE_MAX;
-        }
-    }
-    ~GCPauseGuard()
-    {
-        if (g)
-            g->GCthreshold = saved;
-    }
-    GCPauseGuard(const GCPauseGuard&) = delete;
-    GCPauseGuard& operator=(const GCPauseGuard&) = delete;
-};
-
 int getloadedmodules(lua_State* L)
 {
     const bool includeCore = lua_gettop(L) >= 1 && lua_toboolean(L, 1);
@@ -668,7 +615,8 @@ int getloadedmodules(lua_State* L)
     gcCtx.seenEnvs.reserve(512);
     gcCtx.seenScripts.reserve(512);
 
-    GCPauseGuard gcPause(L);
+    const auto oldThreshold = L->global->GCthreshold;
+    L->global->GCthreshold = SIZE_MAX;
 
     luaM_visitgco(L, &gcCtx,
                   [](void* ctx, lua_Page*, GCObject* pGcObj) -> bool
@@ -783,6 +731,7 @@ int getloadedmodules(lua_State* L)
         lua_rawseti(L, -2, hi);
     }
 
+    L->global->GCthreshold = oldThreshold;
     if (includeCore)
         AppendCoreScripts(L, 1, gcCtx.itemsFound);
 
@@ -825,89 +774,6 @@ int getloadedmodules(lua_State* L)
             lua_pushnil(L);
             lua_rawseti(L, resultIdx, i);
         }
-
-        std::unordered_set<uintptr_t> presentScripts;
-        presentScripts.reserve(static_cast<size_t>(writeIdx) + 4);
-        for (int i = 1; i <= writeIdx; ++i)
-        {
-            lua_rawgeti(L, resultIdx, i);
-            if (lua_isuserdata(L, -1) && lua_objlen(L, -1) >= sizeof(uintptr_t))
-            {
-                const uintptr_t addr = *reinterpret_cast<uintptr_t*>(lua_touserdata(L, -1));
-                if (addr)
-                    presentScripts.insert(addr);
-            }
-            lua_pop(L, 1);
-        }
-
-        auto tryAppendPlayerModule = [&](const char* serviceName, bool viaLocalPlayer)
-        {
-            const int savedTop = lua_gettop(L);
-            lua_getglobal(L, ("game"));
-            if (!lua_isuserdata(L, -1))
-            {
-                lua_settop(L, savedTop);
-                return;
-            }
-            lua_getfield(L, -1, ("GetService"));
-            if (!lua_isfunction(L, -1))
-            {
-                lua_settop(L, savedTop);
-                return;
-            }
-            lua_pushvalue(L, -2);
-            lua_pushstring(L, serviceName);
-            if (lua_pcall(L, 2, 1, 0) != LUA_OK || !lua_isuserdata(L, -1))
-            {
-                lua_settop(L, savedTop);
-                return;
-            }
-            if (viaLocalPlayer)
-            {
-                lua_getfield(L, -1, ("LocalPlayer"));
-                if (!lua_isuserdata(L, -1))
-                {
-                    lua_settop(L, savedTop);
-                    return;
-                }
-                lua_getfield(L, -1, ("FindFirstChild"));
-                if (!lua_isfunction(L, -1))
-                {
-                    lua_settop(L, savedTop);
-                    return;
-                }
-                lua_pushvalue(L, -2);
-                lua_pushstring(L, ("PlayerScripts"));
-                if (lua_pcall(L, 2, 1, 0) != LUA_OK || !lua_isuserdata(L, -1))
-                {
-                    lua_settop(L, savedTop);
-                    return;
-                }
-            }
-            lua_getfield(L, -1, ("FindFirstChild"));
-            if (!lua_isfunction(L, -1))
-            {
-                lua_settop(L, savedTop);
-                return;
-            }
-            lua_pushvalue(L, -2);
-            lua_pushstring(L, ("PlayerModule"));
-            lua_pushboolean(L, 1);
-            if (lua_pcall(L, 3, 1, 0) == LUA_OK && lua_isuserdata(L, -1) && lua_objlen(L, -1) >= sizeof(uintptr_t))
-            {
-                const uintptr_t modAddr = *reinterpret_cast<uintptr_t*>(lua_touserdata(L, -1));
-                char classBuf[64];
-                if (modAddr && ReadInstanceClassName(modAddr, classBuf, sizeof(classBuf)) &&
-                    strcmp(classBuf, ("ModuleScript")) == 0 && presentScripts.insert(modAddr).second)
-                {
-                    lua_rawseti(L, resultIdx, ++writeIdx);
-                }
-            }
-            lua_settop(L, savedTop);
-        };
-
-        tryAppendPlayerModule(("StarterPlayer"), false);
-        tryAppendPlayerModule(("Players"), true);
     }
     return 1;
 }
@@ -928,7 +794,8 @@ __forceinline int getscripts(lua_State* L)
     } Context = {L, 0, lua_gettop(L) >= 1 && lua_toboolean(L, 1), anchors};
     lua_createtable(L, 0, 0);
     const int resultIndex = lua_gettop(L);
-    GCPauseGuard gcPause(L);
+    const auto ullOldThreshold = L->global->GCthreshold;
+    L->global->GCthreshold = SIZE_MAX;
     luaM_visitgco(L, &Context,
                   [](void* ctx, lua_Page* page, GCObject* gco) -> bool
                   {
@@ -1022,6 +889,7 @@ __forceinline int getscripts(lua_State* L)
                       }
                       return true;
                   });
+    L->global->GCthreshold = ullOldThreshold;
 
     // The GC walk only sees instances that still have a Lua userdata alive. A
     // script that errors removes its running thread, and once nothing else
@@ -1171,6 +1039,28 @@ __forceinline int getscripts(lua_State* L)
     return 1;
 }
 
+struct GCPauseGuard
+{
+    global_State* g = nullptr;
+    size_t saved = 0;
+    explicit GCPauseGuard(lua_State* L)
+    {
+        if (L && L->global)
+        {
+            g = L->global;
+            saved = g->GCthreshold;
+            g->GCthreshold = SIZE_MAX;
+        }
+    }
+    ~GCPauseGuard()
+    {
+        if (g)
+            g->GCthreshold = saved;
+    }
+    GCPauseGuard(const GCPauseGuard&) = delete;
+    GCPauseGuard& operator=(const GCPauseGuard&) = delete;
+};
+
 inline void PushGCObjectRaw(lua_State* L, GCObject* gcObj, int tt)
 {
     lua_rawcheckstack(L, 2);
@@ -1211,155 +1101,501 @@ std::vector<GCObject*> CollectGCObjectsOfType(lua_State* L, int targetType)
     return objects;
 }
 
-// getgc walks the GC page list directly: one pass with the
-// collector paused only for the duration of the walk. The result table is
-// weak-keyed ("k"), not weak-value, so its array entries are marked strongly
-// (lgc.cpp traversetable: !weakvalue marks array slots) and cannot hole out
-// after the call returns. No grace window, no live-first BFS.
-void ResetLibraryState()
+// Snapshot grace for getgc: the result table is weak (kvs), so the next GC
+// atomic nils entries whose objects died, and table.find stops at the first
+// nil. Keeping GCthreshold raised until the next scheduler step (at most 1s)
+// protects the snapshot deterministically on the Lua VM thread without racing
+// background mutations against global_State teardown or luaC_step.
+static std::atomic<bool> s_gcPausePending{false};
+static bool gcPauseActive = false;
+static bool gcPauseSnapshotDone = false;
+static size_t gcPauseSavedThreshold = 0;
+static global_State* gcPauseGlobal = nullptr;
+static std::chrono::steady_clock::time_point gcPauseStart{};
+static std::chrono::steady_clock::time_point gcPauseDeadline{};
+
+static void gcPauseBegin(global_State* g)
 {
-    RenvCache = nullptr;
-    RenvCacheState = nullptr;
+    if (!g)
+        return;
+    if (!gcPauseActive || gcPauseGlobal != g)
+    {
+        gcPauseSavedThreshold = g->GCthreshold;
+        gcPauseStart = std::chrono::steady_clock::now();
+        gcPauseActive = true;
+    }
+    gcPauseGlobal = g;
+    gcPauseSnapshotDone = false;
+    g->GCthreshold = SIZE_MAX;
+    s_gcPausePending.store(true, std::memory_order_release);
 }
 
-// The scheduler still calls this once per step; getgc no longer defers a GC
-// pause past the walk, so there is nothing to restore.
-void TickGCPause() {}
-
-// getgc(): functions and userdata-like objects by default, tables only with
-// includeTables = true (tt 7/8 always, tt 6 behind the flag).
-static inline bool gc_object_wanted(uint8_t tt, bool includeTables)
+static void gcPauseExtend()
 {
-    return tt == LUA_TFUNCTION || tt == LUA_TUSERDATA || (includeTables && tt == LUA_TTABLE);
+    if (!gcPauseActive || !gcPauseGlobal)
+        return;
+    const auto now = std::chrono::steady_clock::now();
+    auto deadline = now + std::chrono::milliseconds(150);
+    const auto cap = gcPauseStart + std::chrono::milliseconds(1000);
+    if (deadline > cap)
+        deadline = cap;
+    gcPauseDeadline = deadline;
+    gcPauseSnapshotDone = true;
+}
+
+void ResetGcPauseOnThread(lua_State* L)
+{
+    if (!s_gcPausePending.load(std::memory_order_acquire))
+        return;
+    if (!gcPauseActive || !gcPauseGlobal || !L || L->global != gcPauseGlobal)
+    {
+        gcPauseActive = false;
+        gcPauseSnapshotDone = false;
+        gcPauseGlobal = nullptr;
+        s_gcPausePending.store(false, std::memory_order_release);
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const bool expired = (gcPauseSnapshotDone && now >= gcPauseDeadline) ||
+                         (!gcPauseSnapshotDone && now >= gcPauseStart + std::chrono::milliseconds(2000));
+    if (expired)
+    {
+        if (gcPauseGlobal->GCthreshold == SIZE_MAX)
+            gcPauseGlobal->GCthreshold = gcPauseSavedThreshold;
+        gcPauseActive = false;
+        gcPauseSnapshotDone = false;
+        gcPauseGlobal = nullptr;
+        s_gcPausePending.store(false, std::memory_order_release);
+    }
+}
+
+void ResetLibraryState()
+{
+    gcPauseActive = false;
+    gcPauseSnapshotDone = false;
+    gcPauseSavedThreshold = 0;
+    gcPauseGlobal = nullptr;
+    s_gcPausePending.store(false, std::memory_order_release);
 }
 
 void PushGCObjects(lua_State* L, bool includeTables, bool liveFirst)
 {
-    (void)liveFirst;
     lua_rawcheckstack(L, 4);
     luaC_threadbarrier(L);
 
-    global_State* const g = L->global;
-    // If the heap already crossed its threshold, run one incremental step
-    // before the walk.
-    if (g->totalbytes >= g->GCthreshold)
-        luaC_step(L, true);
+    // Live-first insertion for direct getgc calls: compute the reachable set
+    // (depth 0..2 from GC roots) with a two-level frontier and no unordered_map
+    // per-object allocations, then collect all candidates in a single
+    // luaM_visitgco pass before inserting into the Lua weak table.
+    std::unordered_set<GCObject*> liveSet;
+    if (liveFirst)
+    {
+        auto* g = L->global;
+        liveSet.reserve(32768);
+        std::vector<std::pair<uintptr_t, uintptr_t>> rangesLF;
+        const auto collectRangesLF = [&](lua_Page* head)
+        {
+            for (lua_Page* pg = head; pg; pg = pg->listnext)
+            {
+                if (pg->blockSize <= 0)
+                    continue;
+                const int bc = (pg->pageSize - static_cast<int>(offsetof(lua_Page, data))) / pg->blockSize;
+                if (bc <= 0)
+                    continue;
+                char* d = pg->flags == 1 ? pg->dataptr : pg->data;
+                if (!d)
+                    continue;
+                const uintptr_t b = reinterpret_cast<uintptr_t>(d);
+                rangesLF.push_back({b, b + static_cast<uintptr_t>(bc * pg->blockSize)});
+            }
+        };
+        collectRangesLF(g->allgcopages);
+        collectRangesLF(g->allgcopages_cage);
+        collectRangesLF(g->allpages);
+        for (int i = 0; i < TAGGED_PAGESET_SIZE; ++i)
+            collectRangesLF(g->taggedpageset[i].allpages);
+        std::sort(rangesLF.begin(), rangesLF.end());
+        const auto rangeOk = [&](const void* ptr, size_t sz) -> bool
+        {
+            if (!ptr || sz == 0)
+                return false;
+            const uintptr_t b = reinterpret_cast<uintptr_t>(ptr);
+            size_t lo = 0, hi = rangesLF.size();
+            while (lo < hi)
+            {
+                const size_t mid = (lo + hi) / 2;
+                if (rangesLF[mid].first <= b)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            if (lo == 0)
+                return false;
+            return b + sz >= b && b + sz <= rangesLF[lo - 1].second;
+        };
 
-    lua_createtable(L, 4096, 0);
+        std::vector<GCObject*> frontier0;
+        std::vector<GCObject*> frontier1;
+        frontier0.reserve(256);
+        frontier1.reserve(8192);
+
+        const auto markRoot = [&](GCObject* o)
+        {
+            if (o && liveSet.insert(o).second)
+                frontier0.push_back(o);
+        };
+        const auto markValRoot = [&](auto* v)
+        {
+            if (v && iscollectable(v))
+                markRoot(gcvalue(v));
+        };
+
+        markRoot(reinterpret_cast<GCObject*>(g->mainthread));
+        markRoot(reinterpret_cast<GCObject*>(L));
+        markValRoot(&g->registry);
+        for (int i = 0; i < LUA_T_COUNT; ++i)
+        {
+            if (g->tmname[i])
+                markRoot(reinterpret_cast<GCObject*>(g->tmname[i]));
+            if (g->mt[i])
+                markRoot(reinterpret_cast<GCObject*>(g->mt[i]));
+        }
+        for (int i = 0; i < LUA_UTAG_LIMIT; ++i)
+        {
+            if (g->udatamt[i])
+                markRoot(reinterpret_cast<GCObject*>(g->udatamt[i]));
+        }
+        for (int i = 0; i < UTAG_INTERNAL_LIMIT; ++i)
+        {
+            if (g->udatadirectfields[i])
+                markRoot(reinterpret_cast<GCObject*>(g->udatadirectfields[i]));
+            markValRoot(&g->udatadirect[i].indextm);
+            markValRoot(&g->udatadirect[i].newindextm);
+            markValRoot(&g->udatadirect[i].namecalltm);
+        }
+        for (int i = 0; i < LUA_LUTAG_LIMIT; ++i)
+        {
+            if (g->lightuserdataname[i])
+                markRoot(reinterpret_cast<GCObject*>(g->lightuserdataname[i]));
+        }
+        if (g->builtinPcall)
+            markRoot(reinterpret_cast<GCObject*>(g->builtinPcall));
+        if (g->builtinXpcall)
+            markRoot(reinterpret_cast<GCObject*>(g->builtinXpcall));
+        {
+            int guard = 0;
+            for (UpVal* uv = g->uvhead.u.open.next; uv && uv != &g->uvhead && guard++ < 100000; uv = uv->u.open.next)
+            {
+                if (!rangeOk(uv, sizeof(UpVal)))
+                    break;
+                markRoot(reinterpret_cast<GCObject*>(uv));
+            }
+        }
+
+        const auto expandLevel = [&](const std::vector<GCObject*>& level, std::vector<GCObject*>* nextFrontier)
+        {
+            auto markChild = [&](GCObject* o)
+            {
+                if (o && liveSet.insert(o).second && nextFrontier)
+                    nextFrontier->push_back(o);
+            };
+            auto markValChild = [&](auto* v)
+            {
+                if (v && iscollectable(v))
+                    markChild(gcvalue(v));
+            };
+
+            for (GCObject* o : level)
+            {
+                if (liveSet.size() > 2000000)
+                    break;
+                if (!rangeOk(o, 8))
+                    continue;
+                switch (o->gch.tt)
+                {
+                case LUA_TTABLE:
+                {
+                    auto* h = reinterpret_cast<LuaTable*>(o);
+                    if (!rangeOk(h, sizeof(LuaTable)))
+                        break;
+                    bool weakKey = false;
+                    bool weakValue = false;
+                    if (h->metatable)
+                    {
+                        markChild(reinterpret_cast<GCObject*>(h->metatable));
+                        if (rangeOk(h->metatable, sizeof(LuaTable)))
+                        {
+                            if (const TValue* mode = gfasttm(g, h->metatable, TM_MODE))
+                            {
+                                if (ttisstring(mode))
+                                {
+                                    TString* ts = tsvalue(mode);
+                                    if (rangeOk(ts, offsetof(TString, data)) && ts->len <= 8 &&
+                                        rangeOk(ts, offsetof(TString, data) + ts->len + 1))
+                                    {
+                                        for (unsigned int mi = 0; mi < ts->len; ++mi)
+                                        {
+                                            if (ts->data[mi] == 'k')
+                                                weakKey = true;
+                                            if (ts->data[mi] == 'v')
+                                                weakValue = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!weakValue && h->sizearray > 0 && h->array && h->sizearray <= (1 << 24) &&
+                        rangeOk(h->array, static_cast<size_t>(h->sizearray) * sizeof(TValue)))
+                    {
+                        for (int i = 0; i < h->sizearray; ++i)
+                            markValChild(&h->array[i]);
+                    }
+                    if (h->lsizenode > 0 && h->lsizenode <= 24 && h->node && h->node != &luaH_dummynode)
+                    {
+                        const int nn = sizenode(h);
+                        if (rangeOk(h->node, static_cast<size_t>(nn) * sizeof(LuaNode)))
+                        {
+                            for (int i = 0; i < nn; ++i)
+                            {
+                                LuaNode* nd = h->node + i;
+                                if (ttisnil(gval(nd)))
+                                    continue;
+                                if (!weakKey)
+                                    markValChild(gkey(nd));
+                                if (!weakValue)
+                                    markValChild(gval(nd));
+                            }
+                        }
+                    }
+                    break;
+                }
+                case LUA_TFUNCTION:
+                {
+                    auto* cl = reinterpret_cast<Closure*>(o);
+                    if (!rangeOk(cl, sizeof(Closure)))
+                        break;
+                    if (cl->env)
+                        markChild(reinterpret_cast<GCObject*>(cl->env));
+                    if (cl->isC)
+                    {
+                        if (TString* s = cl->c.debugname)
+                            markChild(reinterpret_cast<GCObject*>(s));
+                        const size_t need =
+                            offsetof(Closure, c.upvals) + static_cast<size_t>(cl->nupvalues) * sizeof(TValue);
+                        if (rangeOk(cl, need))
+                        {
+                            for (int i = 0; i < cl->nupvalues; ++i)
+                                markValChild(&cl->c.upvals[i]);
+                        }
+                    }
+                    else
+                    {
+                        if (cl->l.p)
+                            markChild(reinterpret_cast<GCObject*>(cl->l.p));
+                        const size_t need =
+                            offsetof(Closure, l.uprefs) + static_cast<size_t>(cl->nupvalues) * sizeof(TValue);
+                        if (rangeOk(cl, need))
+                        {
+                            for (int i = 0; i < cl->nupvalues; ++i)
+                                markValChild(&cl->l.uprefs[i]);
+                        }
+                    }
+                    break;
+                }
+                case LUA_TTHREAD:
+                {
+                    auto* th = reinterpret_cast<lua_State*>(o);
+                    if (!rangeOk(th, offsetof(lua_State, gt) + sizeof(LuaTable*)))
+                        break;
+                    if (th->gt)
+                        markChild(reinterpret_cast<GCObject*>(th->gt));
+                    if (th->namecall)
+                        markChild(reinterpret_cast<GCObject*>(th->namecall));
+                    if (th->finalizers)
+                        markChild(reinterpret_cast<GCObject*>(th->finalizers));
+                    if (th->stack && th->top && th->top >= th->stack)
+                    {
+                        const ptrdiff_t cnt = th->top - th->stack;
+                        const int cap = th->stacksize;
+                        if (cnt >= 0 && cnt <= cap && cnt <= (1 << 20) &&
+                            rangeOk(th->stack, static_cast<size_t>(cnt) * sizeof(TValue)))
+                        {
+                            for (StkId s = th->stack; s < th->top; ++s)
+                                markValChild(s);
+                        }
+                    }
+                    {
+                        int guard = 0;
+                        for (UpVal* uv = th->openupval; uv && guard++ < 100000; uv = uv->u.open.threadnext)
+                        {
+                            if (!rangeOk(uv, sizeof(UpVal)))
+                                break;
+                            markChild(reinterpret_cast<GCObject*>(uv));
+                        }
+                    }
+                    break;
+                }
+                case LUA_TPROTO:
+                {
+                    auto* f = reinterpret_cast<Proto*>(o);
+                    if (!rangeOk(f, sizeof(Proto)))
+                        break;
+                    if (TString* s = f->source)
+                        markChild(reinterpret_cast<GCObject*>(s));
+                    if (TString* s = f->debugname)
+                        markChild(reinterpret_cast<GCObject*>(s));
+                    if (f->sizek > 0 && f->k && f->sizek <= (1 << 20) &&
+                        rangeOk(f->k, static_cast<size_t>(f->sizek) * sizeof(TValue)))
+                    {
+                        for (int i = 0; i < f->sizek; ++i)
+                            markValChild(&f->k[i]);
+                    }
+                    if (f->sizeupvalues > 0 && f->upvalues && f->sizeupvalues <= (1 << 20) &&
+                        rangeOk(f->upvalues, static_cast<size_t>(f->sizeupvalues) * sizeof(TString*)))
+                    {
+                        for (int i = 0; i < f->sizeupvalues; ++i)
+                        {
+                            if (f->upvalues[i])
+                                markChild(reinterpret_cast<GCObject*>(f->upvalues[i]));
+                        }
+                    }
+                    if (f->sizep > 0 && f->p && f->sizep <= (1 << 20) &&
+                        rangeOk(f->p, static_cast<size_t>(f->sizep) * sizeof(Proto*)))
+                    {
+                        for (int i = 0; i < f->sizep; ++i)
+                        {
+                            if (f->p[i])
+                                markChild(reinterpret_cast<GCObject*>(f->p[i]));
+                        }
+                    }
+                    if (f->sizelocvars > 0 && f->locvars && f->sizelocvars <= (1 << 20) &&
+                        rangeOk(f->locvars, static_cast<size_t>(f->sizelocvars) * sizeof(LocVar)))
+                    {
+                        for (int i = 0; i < f->sizelocvars; ++i)
+                        {
+                            if (f->locvars[i].varname)
+                                markChild(reinterpret_cast<GCObject*>(f->locvars[i].varname));
+                        }
+                    }
+                    if (f->optimized)
+                        markChild(reinterpret_cast<GCObject*>(f->optimized));
+                    if (f->deoptimized)
+                        markChild(reinterpret_cast<GCObject*>(f->deoptimized));
+                    if (f->lazychunk && rangeOk(f->lazychunk, sizeof(LuauLazyChunk)))
+                    {
+                        if (f->lazychunk->envt)
+                            markChild(reinterpret_cast<GCObject*>(f->lazychunk->envt));
+                        if (f->lazychunk->importenv)
+                            markChild(reinterpret_cast<GCObject*>(f->lazychunk->importenv));
+                    }
+                    break;
+                }
+                case LUA_TUSERDATA:
+                {
+                    auto* u = reinterpret_cast<Udata*>(o);
+                    if (!rangeOk(u, sizeof(Udata)))
+                        break;
+                    if (LuaTable* mt = u->metatable)
+                        markChild(reinterpret_cast<GCObject*>(mt));
+                    break;
+                }
+                case LUA_TUPVAL:
+                {
+                    auto* uv = reinterpret_cast<UpVal*>(o);
+                    if (!rangeOk(uv, sizeof(UpVal)))
+                        break;
+                    if (uv->v && rangeOk(uv->v, sizeof(TValue)))
+                        markValChild(uv->v);
+                    break;
+                }
+                default:
+                    break;
+                }
+            }
+        };
+
+        expandLevel(frontier0, &frontier1);
+        expandLevel(frontier1, nullptr);
+    }
+
+    gcPauseBegin(L->global);
+
+    std::vector<GCObject*> bucketLive;
+    std::vector<GCObject*> bucketLiveOther;
+    std::vector<GCObject*> bucketRest;
+    if (liveFirst)
+        bucketLive.reserve(16384);
+    bucketRest.reserve(includeTables ? 32768 : 16384);
+
+    struct CollectAllCtx
+    {
+        global_State* g;
+        bool includeTables;
+        bool liveFirst;
+        std::unordered_set<GCObject*>* liveSet;
+        std::vector<GCObject*>* bucketLive;
+        std::vector<GCObject*>* bucketLiveOther;
+        std::vector<GCObject*>* bucketRest;
+    } collectCtx{L->global, includeTables, liveFirst, &liveSet, &bucketLive, &bucketLiveOther, &bucketRest};
+
+    luaM_visitgco(
+        L, &collectCtx,
+        [](void* ctx, lua_Page*, GCObject* gcObj) -> bool
+        {
+            const auto* c = static_cast<CollectAllCtx*>(ctx);
+            const auto tt = gcObj->gch.tt;
+            if (tt == LUA_TFUNCTION || (c->includeTables && (tt == LUA_TTABLE || tt == LUA_TTHREAD ||
+                                                             tt == LUA_TUSERDATA || tt == LUA_TBUFFER)))
+            {
+                if (c->liveFirst && c->liveSet->count(gcObj))
+                {
+                    if (!isdead(c->g, gcObj))
+                        c->bucketLive->push_back(gcObj);
+                    else
+                        c->bucketLiveOther->push_back(gcObj);
+                }
+                else
+                {
+                    c->bucketRest->push_back(gcObj);
+                }
+            }
+            return false;
+        });
+
+    const int totalCount = static_cast<int>(bucketLive.size() + bucketLiveOther.size() + bucketRest.size());
+    lua_createtable(L, totalCount, 0);
     lua_newtable(L);
     lua_pushstring(L, ("kvs"));
     lua_setfield(L, -2, ("__mode"));
     lua_setmetatable(L, -2);
 
-    struct GCOContext
+    int outIdx = 0;
+    const auto pushBucket = [&](const std::vector<GCObject*>& bucket)
     {
-        lua_State* luaThread;
-        global_State* g;
-        bool includeTables;
-        int itemsFound;
-    } gcCtx{L, g, includeTables, 0};
+        for (GCObject* obj : bucket)
+        {
+            lua_rawcheckstack(L, 2);
+            L->top->value.gc = obj;
+            L->top->tt = obj->gch.tt;
+            incr_top(L);
+            lua_rawseti(L, -2, ++outIdx);
+        }
+    };
+    if (liveFirst)
+    {
+        pushBucket(bucketLive);
+        pushBucket(bucketLiveOther);
+    }
+    pushBucket(bucketRest);
 
-    // Pause the collector for the walk only, then restore the saved threshold.
-    const size_t savedThreshold = g->GCthreshold;
-    g->GCthreshold = SIZE_MAX;
-
-    luaM_visitgco(L, &gcCtx,
-                  [](void* ctx, lua_Page*, GCObject* gcObj) -> bool
-                  {
-                      auto* c = static_cast<GCOContext*>(ctx);
-                      if (isdead(c->g, gcObj))
-                          return false;
-                      if (!gc_object_wanted(gcObj->gch.tt, c->includeTables))
-                          return false;
-                      lua_rawcheckstack(c->luaThread, 2);
-                      c->luaThread->top->value.gc = gcObj;
-                      c->luaThread->top->tt = gcObj->gch.tt;
-                      incr_top(c->luaThread);
-                      lua_rawseti(c->luaThread, -2, ++c->itemsFound);
-                      return false;
-                  });
-
-    g->GCthreshold = savedThreshold;
-}
-// Roblox's stock collectgarbage only accepts "count" ("collectgarbage must be
-// called with 'count'; use gcinfo() instead"), so hubs that call
-// collectgarbage("collect") / ("step") error out. Expose the full Luau lua_gc
-// operation set inside the executor environment instead.
-int runbytecode(lua_State* L)
-{
-    size_t bytecodeLength = 0;
-    const char* bytecode = luaL_checklstring(L, 1, &bytecodeLength);
-    if (!bytecode || bytecodeLength == 0)
-    {
-        lua_pushnil(L);
-        lua_pushstring(L, "invalid bytecode");
-        return 2;
-    }
-    const unsigned char first = static_cast<unsigned char>(bytecode[0]);
-    if (first == 0 || first > 6)
-    {
-        lua_pushnil(L);
-        lua_pushstring(L, "attempt to run source as bytecode, use loadstring instead");
-        return 2;
-    }
-    if (luau_load(L, "=runbytecode", bytecode, bytecodeLength, 0) != LUA_OK)
-    {
-        lua_pushnil(L);
-        lua_insert(L, -2);
-        return 2;
-    }
-    if (!lua_isfunction(L, -1) || lua_iscfunction(L, -1))
-    {
-        lua_pop(L, 1);
-        lua_pushnil(L);
-        lua_pushstring(L, "bytecode did not produce a Lua closure");
-        return 2;
-    }
-    return 1;
-}
-
-int collectgarbage(lua_State* L)
-{
-    const char* opt = luaL_optlstring(L, 1, "collect", nullptr);
-    int what = -1;
-    if (!opt || strcmp(opt, "collect") == 0)
-        what = LUA_GCCOLLECT;
-    else if (strcmp(opt, "count") == 0)
-        what = LUA_GCCOUNT;
-    else if (strcmp(opt, "countb") == 0)
-        what = LUA_GCCOUNTB;
-    else if (strcmp(opt, "step") == 0)
-        what = LUA_GCSTEP;
-    else if (strcmp(opt, "isrunning") == 0)
-        what = LUA_GCISRUNNING;
-    else if (strcmp(opt, "stop") == 0)
-        what = LUA_GCSTOP;
-    else if (strcmp(opt, "restart") == 0)
-        what = LUA_GCRESTART;
-    if (what < 0)
-        luaL_argerror(L, 1, "invalid option");
-    const int data = what == LUA_GCSTEP ? luaL_optinteger(L, 2, 0) : 0;
-    const int res = lua_gc(L, what, data);
-    switch (what)
-    {
-    case LUA_GCCOUNT:
-    case LUA_GCCOUNTB:
-        lua_pushnumber(L, static_cast<double>(res));
-        return 1;
-    case LUA_GCISRUNNING:
-    case LUA_GCSTEP:
-        lua_pushboolean(L, res != 0);
-        return 1;
-    default:
-        return 0;
-    }
+    gcPauseExtend();
 }
 
 int getgc(lua_State* L)
 {
     ScopedPerfTimer perfTimer("getgc");
-    // Arg #1 uses lua_toboolean semantics, so getgc(1) counts.
-    const bool includeTables = lua_toboolean(L, 1) != 0;
+    const bool includeTables = luaL_optboolean(L, 1, false);
     PushGCObjects(L, includeTables, includeTables);
     return 1;
 };
@@ -1457,14 +1693,49 @@ static int PushCallingScript(lua_State* L, lua_State* Source)
         if (!Env)
             continue;
 
+        // Read `script` without invoking user __index metamethods so spoofed
+        // environments cannot hijack or break getcallingscript().
         PushTable(L, Env);
-        lua_getfield(L, -1, ("script"));
-        lua_remove(L, -2);
+        bool foundScript = false;
+        for (int depth = 0; depth < 8 && lua_istable(L, -1); ++depth)
+        {
+            lua_pushstring(L, ("script"));
+            lua_rawget(L, -2);
+            if (!lua_isnil(L, -1))
+            {
+                lua_remove(L, -2);
+                foundScript = true;
+                break;
+            }
+            lua_pop(L, 1);
 
-        if (!lua_isnil(L, -1))
+            if (!lua_getmetatable(L, -1))
+                break;
+            lua_pushstring(L, ("__index"));
+            lua_rawget(L, -2);
+            lua_remove(L, -2); // pop metatable
+            if (!lua_istable(L, -1))
+            {
+                lua_pop(L, 1);
+                break;
+            }
+            lua_remove(L, -2); // replace current table with __index table
+        }
+
+        if (foundScript)
             return 1;
 
         lua_pop(L, 1);
+    }
+
+    if (Source->userdata && !Source->userdata->Script.expired())
+    {
+        auto script = Source->userdata->Script.lock();
+        if (script)
+        {
+            Roblox::InstanceBridge::Weak(L, script);
+            return 1;
+        }
     }
 
     lua_pushnil(L);
@@ -1778,11 +2049,10 @@ int getscriptclosure(lua_State* L)
         return 1;
     }
 
-    // 0.751.0.7511608's LuaVMLoad expects the 8-byte plain marker followed by
+    // 0.751.0.7511605's LuaVMLoad expects the 8-byte plain marker followed by
     // the raw decoded Luau bytecode. The compare target moved in .rdata from
-    // 0x6BC23F0 (0.751.0.7511605) to 0x6BC43F0 (+0x2000); the old address no
-    // longer contains the marker in version-dad5a61e875c45b3.
-    const uint64_t magic = *reinterpret_cast<const uint64_t*>(REBASE(0x6BC43F0));
+    // 0x6BC2388 to 0x6BC23F0 (+0x68); the old address now contains zeros.
+    const uint64_t magic = *reinterpret_cast<const uint64_t*>(REBASE(0x6BC23F0));
     std::string payload;
     payload.resize(sizeof(magic) + decoded.size());
     std::memcpy(payload.data(), &magic, sizeof(magic));
@@ -1848,27 +2118,6 @@ int getscriptclosure(lua_State* L)
 
 typedef void(__fastcall* PushInstanceWeakPtrT)(lua_State* L, std::weak_ptr<uintptr_t>);
 static PushInstanceWeakPtrT PushInstanceWeakPtr = (PushInstanceWeakPtrT)Roblox::PushInstance;
-
-int getscriptfromfunction(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TFUNCTION);
-    Closure* cl = clvalue(luaA_toobject(L, 1));
-    if (!cl || cl->isC)
-    {
-        lua_pushnil(L);
-        return 1;
-    }
-    LuaTable* env = SafeGetClosureEnv(cl);
-    if (!env)
-    {
-        lua_pushnil(L);
-        return 1;
-    }
-    PushTable(L, env);
-    lua_rawgetfield(L, -1, ("script"));
-    lua_remove(L, -2);
-    return 1;
-}
 
 int getscriptfromthread(lua_State* L)
 {
@@ -1984,7 +2233,8 @@ int getallthreads(lua_State* L)
         return 1;
 
     // Walk all GC pages and collect reachable threads
-    GCPauseGuard gcPause(L);
+    const auto oldGCThreshold = g->GCthreshold;
+    g->GCthreshold = SIZE_MAX;
 
     for (lua_Page* page = g->allgcopages; page; page = luaM_getnextpage(page))
     {
@@ -1998,7 +2248,7 @@ int getallthreads(lua_State* L)
         {
             GCObject* gco = reinterpret_cast<GCObject*>(pos);
 
-            if (gco->gch.tt != LUA_TTHREAD || isdead(g, gco))
+            if (gco->gch.tt != LUA_TTHREAD)
                 continue;
 
             lua_State* thread = reinterpret_cast<lua_State*>(pos);
@@ -2013,6 +2263,8 @@ int getallthreads(lua_State* L)
             lua_rawseti(L, resultIdx, index);
         }
     }
+
+    g->GCthreshold = oldGCThreshold;
 
     return 1;
 }
@@ -2355,7 +2607,23 @@ int getmenv(lua_State* L)
         lua_pop(L, 1);
     }
 
-    lua_pushnil(L);
+    // 4) fallback for valid ModuleScripts whose thread/bytecode env is unavailable:
+    //    return a sandboxed env table bound to `script` rather than nil.
+    lua_newtable(L);
+    lua_pushvalue(L, 1);
+    lua_setfield(L, -2, "script");
+    lua_newtable(L);
+    if (Shared::RobloxState && Shared::RobloxState->gt)
+    {
+        sethvalue(L, L->top, Shared::RobloxState->gt);
+        L->top++;
+    }
+    else
+    {
+        lua_pushvalue(L, LUA_GLOBALSINDEX);
+    }
+    lua_setfield(L, -2, "__index");
+    lua_setmetatable(L, -2);
     return 1;
 }
 
@@ -2705,23 +2973,33 @@ inline int filtergc(lua_State* L)
 
     if (lua_isfunction(L, 1))
     {
+        const bool predReturnOne = lua_toboolean(L, 2) != 0;
         lua_newtable(L);
         const int matchesIndex = lua_gettop(L);
         int matchCount = 0;
 
-        PushGCObjects(L, true);
-        const int gcTable = lua_gettop(L);
-        const int gcCount = lua_objlen(L, gcTable);
-
-        for (int i = 1; i <= gcCount; ++i)
-        {
-            lua_rawgeti(L, gcTable, i);
-            if (lua_isnil(L, -1))
+        GCPauseGuard gcGuard(L);
+        std::vector<GCObject*> candidates;
+        candidates.reserve(16384);
+        luaM_visitgco(
+            L, &candidates,
+            [](void* rawCtx, lua_Page*, GCObject* gcObj) -> bool
             {
-                lua_pop(L, 1);
-                continue;
-            }
+                const auto tt = gcObj->gch.tt;
+                if (tt == LUA_TFUNCTION || tt == LUA_TTABLE || tt == LUA_TTHREAD || tt == LUA_TUSERDATA ||
+                    tt == LUA_TBUFFER)
+                {
+                    static_cast<std::vector<GCObject*>*>(rawCtx)->push_back(gcObj);
+                }
+                return false;
+            });
 
+        for (GCObject* gcObj : candidates)
+        {
+            if (isdead(L->global, gcObj))
+                continue;
+
+            PushGCObjectRaw(L, gcObj, gcObj->gch.tt);
             lua_pushvalue(L, 1);
             lua_pushvalue(L, -2);
 
@@ -2730,6 +3008,12 @@ inline int filtergc(lua_State* L)
                 if (lua_toboolean(L, -1))
                 {
                     lua_pop(L, 1);
+                    if (predReturnOne)
+                    {
+                        lua_replace(L, matchesIndex);
+                        lua_settop(L, matchesIndex);
+                        return 1;
+                    }
                     lua_pushvalue(L, -1);
                     lua_rawseti(L, matchesIndex, ++matchCount);
                 }
@@ -2746,7 +3030,12 @@ inline int filtergc(lua_State* L)
             lua_pop(L, 1);
         }
 
-        lua_pop(L, 1);
+        if (predReturnOne)
+        {
+            lua_pop(L, 1);
+            lua_pushnil(L);
+            return 1;
+        }
         return 1;
     }
 
@@ -3350,1196 +3639,6 @@ int getscriptglobals(lua_State* L)
     return 0;
 }
 
-static int EvalFilterObject(lua_State* L, int filterIdx, int argStart, int argCount)
-{
-    filterIdx = lua_absindex(L, filterIdx);
-    if (lua_isfunction(L, filterIdx))
-    {
-        lua_rawcheckstack(L, argCount + 1);
-        lua_pushvalue(L, filterIdx);
-        for (int i = 0; i < argCount; ++i)
-            lua_pushvalue(L, argStart + i);
-        if (lua_pcall(L, argCount, 1, 0) != LUA_OK)
-        {
-            lua_pop(L, 1);
-            return 0;
-        }
-        const int res = lua_toboolean(L, -1);
-        lua_pop(L, 1);
-        return res;
-    }
-    if (!lua_istable(L, filterIdx))
-        return 0;
-    lua_getfield(L, filterIdx, "Matches");
-    if (!lua_isfunction(L, -1))
-    {
-        lua_pop(L, 1);
-        return 0;
-    }
-    lua_rawcheckstack(L, argCount + 2);
-    lua_pushvalue(L, filterIdx);
-    for (int i = 0; i < argCount; ++i)
-        lua_pushvalue(L, argStart + i);
-    if (lua_pcall(L, argCount + 1, 1, 0) != LUA_OK)
-    {
-        lua_pop(L, 1);
-        return 0;
-    }
-    const int res = lua_toboolean(L, -1);
-    lua_pop(L, 1);
-    return res;
-}
-
-static int FilterCallTrampoline(lua_State* L)
-{
-    lua_getfield(L, 1, "Matches");
-    if (!lua_isfunction(L, -1))
-    {
-        lua_pop(L, 1);
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    const int top = lua_gettop(L);
-    lua_insert(L, 1);
-    lua_call(L, top - 1, 1);
-    return 1;
-}
-
-static void AttachFilterMeta(lua_State* L, int tblIdx)
-{
-    tblIdx = lua_absindex(L, tblIdx);
-    lua_newtable(L);
-    lua_pushcfunction(L, FilterCallTrampoline, "filter_call");
-    lua_setfield(L, -2, "__call");
-    lua_setmetatable(L, tblIdx);
-}
-
-static int AnyFilterMatches(lua_State* L)
-{
-    const int top = lua_gettop(L);
-    lua_getfield(L, 1, "Filters");
-    if (!lua_istable(L, -1))
-    {
-        lua_pop(L, 1);
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    const int listIdx = lua_gettop(L);
-    const int n = static_cast<int>(lua_objlen(L, listIdx));
-    for (int i = 1; i <= n; ++i)
-    {
-        lua_rawgeti(L, listIdx, i);
-        const int ok = EvalFilterObject(L, -1, 2, top - 1);
-        lua_pop(L, 1);
-        if (ok)
-        {
-            lua_pop(L, 1);
-            lua_pushboolean(L, 1);
-            return 1;
-        }
-    }
-    lua_pop(L, 1);
-    lua_pushboolean(L, 0);
-    return 1;
-}
-
-static int AllFilterMatches(lua_State* L)
-{
-    const int top = lua_gettop(L);
-    lua_getfield(L, 1, "Filters");
-    if (!lua_istable(L, -1))
-    {
-        lua_pop(L, 1);
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    const int listIdx = lua_gettop(L);
-    const int n = static_cast<int>(lua_objlen(L, listIdx));
-    for (int i = 1; i <= n; ++i)
-    {
-        lua_rawgeti(L, listIdx, i);
-        const int ok = EvalFilterObject(L, -1, 2, top - 1);
-        lua_pop(L, 1);
-        if (!ok)
-        {
-            lua_pop(L, 1);
-            lua_pushboolean(L, 0);
-            return 1;
-        }
-    }
-    lua_pop(L, 1);
-    lua_pushboolean(L, 1);
-    return 1;
-}
-
-static int NotFilterMatches(lua_State* L)
-{
-    const int top = lua_gettop(L);
-    lua_getfield(L, 1, "Filter");
-    const int ok = EvalFilterObject(L, -1, 2, top - 1);
-    lua_pop(L, 1);
-    lua_pushboolean(L, ok ? 0 : 1);
-    return 1;
-}
-
-static int TypeFilterMatches(lua_State* L)
-{
-    lua_getfield(L, 1, "ArgIndex");
-    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    lua_getfield(L, 1, "ExpectedType");
-    const char* expected = lua_tostring(L, -1);
-    lua_pop(L, 1);
-    const int targetStack = 1 + argIdx;
-    if (!expected || argIdx < 1 || targetStack > lua_gettop(L))
-    {
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    const char* actual = luaL_typename(L, targetStack);
-    lua_pushboolean(L, actual && std::strcmp(actual, expected) == 0);
-    return 1;
-}
-
-static int NamecallFilterMatches(lua_State* L)
-{
-    lua_getfield(L, 1, "Method");
-    const char* expected = lua_tostring(L, -1);
-    lua_pop(L, 1);
-    const char* actual = lua_namecallatom(L, nullptr);
-    lua_pushboolean(L, expected && actual && std::strcmp(actual, expected) == 0);
-    return 1;
-}
-
-static int InstanceFilterMatches(lua_State* L)
-{
-    lua_getfield(L, 1, "ArgIndex");
-    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    lua_getfield(L, 1, "ClassName");
-    const char* className = lua_tostring(L, -1);
-    lua_pop(L, 1);
-    const int targetStack = 1 + argIdx;
-    if (!className || argIdx < 1 || targetStack > lua_gettop(L) || !lua_isuserdata(L, targetStack))
-    {
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    const char* tn = luaL_typename(L, targetStack);
-    if (!tn || std::strcmp(tn, "Instance") != 0)
-    {
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    lua_getfield(L, targetStack, "IsA");
-    if (!lua_isfunction(L, -1))
-    {
-        lua_pop(L, 1);
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    lua_pushvalue(L, targetStack);
-    lua_pushstring(L, className);
-    if (lua_pcall(L, 2, 1, 0) != LUA_OK)
-    {
-        lua_pop(L, 1);
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    const int ok = lua_toboolean(L, -1);
-    lua_pop(L, 1);
-    lua_pushboolean(L, ok);
-    return 1;
-}
-
-static int UserdataFilterMatches(lua_State* L)
-{
-    lua_getfield(L, 1, "ArgIndex");
-    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    const int targetStack = 1 + argIdx;
-    lua_pushboolean(L, argIdx >= 1 && targetStack <= lua_gettop(L) && lua_type(L, targetStack) == LUA_TUSERDATA);
-    return 1;
-}
-
-static int ArgFilterMatches(lua_State* L)
-{
-    lua_getfield(L, 1, "ArgIndex");
-    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    const int targetStack = 1 + argIdx;
-    if (argIdx < 1 || targetStack > lua_gettop(L))
-    {
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    lua_getfield(L, 1, "Value");
-    const int eq = lua_equal(L, targetStack, -1);
-    lua_pop(L, 1);
-    lua_pushboolean(L, eq);
-    return 1;
-}
-
-static int BuildMultiFilter(lua_State* L, const char* kind, lua_CFunction matchFn)
-{
-    const int argc = lua_gettop(L);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, kind);
-    lua_setfield(L, outIdx, "Type");
-    lua_newtable(L);
-    const int listIdx = lua_gettop(L);
-    if (argc == 1 && lua_istable(L, 1) && !lua_getmetatable(L, 1))
-    {
-        const int n = static_cast<int>(lua_objlen(L, 1));
-        for (int i = 1; i <= n; ++i)
-        {
-            lua_rawgeti(L, 1, i);
-            lua_rawseti(L, listIdx, i);
-        }
-    }
-    else
-    {
-        if (argc == 1 && lua_istable(L, 1))
-            lua_pop(L, 1);
-        for (int i = 1; i <= argc; ++i)
-        {
-            lua_pushvalue(L, i);
-            lua_rawseti(L, listIdx, i);
-        }
-    }
-    lua_setfield(L, outIdx, "Filters");
-    lua_pushcfunction(L, matchFn, kind);
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int AnyFilter_new(lua_State* L)
-{
-    return BuildMultiFilter(L, "AnyFilter", AnyFilterMatches);
-}
-
-static int AllFilter_new(lua_State* L)
-{
-    return BuildMultiFilter(L, "AllFilter", AllFilterMatches);
-}
-
-static int NotFilter_new(lua_State* L)
-{
-    luaL_checkany(L, 1);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "NotFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushvalue(L, 1);
-    lua_setfield(L, outIdx, "Filter");
-    lua_pushcfunction(L, NotFilterMatches, "NotFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int TypeFilter_new(lua_State* L)
-{
-    const int argIdx = luaL_checkinteger(L, 1);
-    const char* typeName = luaL_checkstring(L, 2);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "TypeFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushinteger(L, argIdx);
-    lua_setfield(L, outIdx, "ArgIndex");
-    lua_pushstring(L, typeName);
-    lua_setfield(L, outIdx, "ExpectedType");
-    lua_pushcfunction(L, TypeFilterMatches, "TypeFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int NamecallFilter_new(lua_State* L)
-{
-    const char* method = luaL_checkstring(L, 1);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "NamecallFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushstring(L, method);
-    lua_setfield(L, outIdx, "Method");
-    lua_pushcfunction(L, NamecallFilterMatches, "NamecallFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int InstanceFilter_new(lua_State* L)
-{
-    const int argIdx = luaL_checkinteger(L, 1);
-    const char* className = luaL_checkstring(L, 2);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "InstanceFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushinteger(L, argIdx);
-    lua_setfield(L, outIdx, "ArgIndex");
-    lua_pushstring(L, className);
-    lua_setfield(L, outIdx, "ClassName");
-    lua_pushcfunction(L, InstanceFilterMatches, "InstanceFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int UserdataFilter_new(lua_State* L)
-{
-    const int argIdx = luaL_checkinteger(L, 1);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "UserdataFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushinteger(L, argIdx);
-    lua_setfield(L, outIdx, "ArgIndex");
-    lua_pushcfunction(L, UserdataFilterMatches, "UserdataFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int ArgFilter_new(lua_State* L)
-{
-    const int argIdx = luaL_checkinteger(L, 1);
-    luaL_checkany(L, 2);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "ArgFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushinteger(L, argIdx);
-    lua_setfield(L, outIdx, "ArgIndex");
-    lua_pushvalue(L, 2);
-    lua_setfield(L, outIdx, "Value");
-    lua_pushcfunction(L, ArgFilterMatches, "ArgFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int ClassFilterMatches(lua_State* L)
-{
-    lua_getfield(L, 1, "ArgIndex");
-    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    lua_getfield(L, 1, "ClassName");
-    const char* className = lua_tostring(L, -1);
-    lua_pop(L, 1);
-    const int targetStack = 1 + argIdx;
-    if (!className || argIdx < 1 || targetStack > lua_gettop(L) || !lua_isuserdata(L, targetStack))
-    {
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    const char* tn = luaL_typename(L, targetStack);
-    if (!tn || std::strcmp(tn, "Instance") != 0)
-    {
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    lua_getfield(L, targetStack, "ClassName");
-    const char* actual = lua_tostring(L, -1);
-    const bool ok = actual && std::strcmp(actual, className) == 0;
-    lua_pop(L, 1);
-    lua_pushboolean(L, ok);
-    return 1;
-}
-
-static int TableFilterMatches(lua_State* L)
-{
-    lua_getfield(L, 1, "ArgIndex");
-    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    const int targetStack = 1 + argIdx;
-    if (argIdx < 1 || targetStack > lua_gettop(L) || !lua_istable(L, targetStack))
-    {
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    lua_getfield(L, 1, "Key");
-    if (lua_isnil(L, -1))
-    {
-        lua_pop(L, 1);
-        lua_pushboolean(L, 1);
-        return 1;
-    }
-    lua_gettable(L, targetStack);
-    if (lua_isnil(L, -1))
-    {
-        lua_pop(L, 1);
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    lua_getfield(L, 1, "HasValue");
-    const bool hasVal = lua_toboolean(L, -1) != 0;
-    lua_pop(L, 1);
-    if (!hasVal)
-    {
-        lua_pop(L, 1);
-        lua_pushboolean(L, 1);
-        return 1;
-    }
-    lua_getfield(L, 1, "Value");
-    const int eq = lua_equal(L, -2, -1);
-    lua_pop(L, 2);
-    lua_pushboolean(L, eq);
-    return 1;
-}
-
-static int FunctionFilterMatches(lua_State* L)
-{
-    lua_getfield(L, 1, "ArgIndex");
-    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    const int targetStack = 1 + argIdx;
-    lua_pushboolean(L, argIdx >= 1 && targetStack <= lua_gettop(L) && lua_isfunction(L, targetStack));
-    return 1;
-}
-
-static int NumberFilterMatches(lua_State* L)
-{
-    lua_getfield(L, 1, "ArgIndex");
-    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    const int targetStack = 1 + argIdx;
-    if (argIdx < 1 || targetStack > lua_gettop(L) || !lua_isnumber(L, targetStack))
-    {
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    const double val = lua_tonumber(L, targetStack);
-    lua_getfield(L, 1, "Min");
-    if (lua_isnumber(L, -1) && val < lua_tonumber(L, -1))
-    {
-        lua_pop(L, 1);
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    lua_pop(L, 1);
-    lua_getfield(L, 1, "Max");
-    if (lua_isnumber(L, -1) && val > lua_tonumber(L, -1))
-    {
-        lua_pop(L, 1);
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    lua_pop(L, 1);
-    lua_pushboolean(L, 1);
-    return 1;
-}
-
-static int StringFilterMatches(lua_State* L)
-{
-    lua_getfield(L, 1, "ArgIndex");
-    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    const int targetStack = 1 + argIdx;
-    if (argIdx < 1 || targetStack > lua_gettop(L) || lua_type(L, targetStack) != LUA_TSTRING)
-    {
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    lua_getfield(L, 1, "Text");
-    if (!lua_isstring(L, -1))
-    {
-        lua_pop(L, 1);
-        lua_pushboolean(L, 1);
-        return 1;
-    }
-    size_t expectedLen = 0;
-    const char* expected = lua_tolstring(L, -1, &expectedLen);
-    size_t actualLen = 0;
-    const char* actual = lua_tolstring(L, targetStack, &actualLen);
-    lua_pop(L, 1);
-    lua_getfield(L, 1, "Substring");
-    const bool sub = lua_toboolean(L, -1) != 0;
-    lua_pop(L, 1);
-    if (!actual || !expected)
-    {
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    if (sub)
-        lua_pushboolean(L, std::string_view(actual, actualLen).find(std::string_view(expected, expectedLen)) !=
-                               std::string_view::npos);
-    else
-        lua_pushboolean(L, actualLen == expectedLen && std::memcmp(actual, expected, actualLen) == 0);
-    return 1;
-}
-
-static int ThreadFilterMatches(lua_State* L)
-{
-    lua_getfield(L, 1, "ArgIndex");
-    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    const int targetStack = 1 + argIdx;
-    lua_pushboolean(L, argIdx >= 1 && targetStack <= lua_gettop(L) && lua_isthread(L, targetStack));
-    return 1;
-}
-
-static int BooleanFilterMatches(lua_State* L)
-{
-    lua_getfield(L, 1, "ArgIndex");
-    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    const int targetStack = 1 + argIdx;
-    if (argIdx < 1 || targetStack > lua_gettop(L) || !lua_isboolean(L, targetStack))
-    {
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    lua_getfield(L, 1, "Expected");
-    if (lua_isboolean(L, -1))
-    {
-        const bool ok = lua_toboolean(L, targetStack) == lua_toboolean(L, -1);
-        lua_pop(L, 1);
-        lua_pushboolean(L, ok);
-        return 1;
-    }
-    lua_pop(L, 1);
-    lua_pushboolean(L, 1);
-    return 1;
-}
-
-static int NilFilterMatches(lua_State* L)
-{
-    lua_getfield(L, 1, "ArgIndex");
-    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    const int targetStack = 1 + argIdx;
-    lua_pushboolean(L, argIdx >= 1 && (targetStack > lua_gettop(L) || lua_isnil(L, targetStack)));
-    return 1;
-}
-
-static int CustomFilterMatches(lua_State* L)
-{
-    const int top = lua_gettop(L);
-    lua_getfield(L, 1, "Predicate");
-    if (!lua_isfunction(L, -1))
-    {
-        lua_pop(L, 1);
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    lua_rawcheckstack(L, top);
-    for (int i = 2; i <= top; ++i)
-        lua_pushvalue(L, i);
-    if (lua_pcall(L, top - 1, 1, 0) != LUA_OK)
-    {
-        lua_pop(L, 1);
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    const int ok = lua_toboolean(L, -1);
-    lua_pop(L, 1);
-    lua_pushboolean(L, ok);
-    return 1;
-}
-
-static int ClassFilter_new(lua_State* L)
-{
-    const int argIdx = luaL_checkinteger(L, 1);
-    const char* className = luaL_checkstring(L, 2);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "ClassFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushinteger(L, argIdx);
-    lua_setfield(L, outIdx, "ArgIndex");
-    lua_pushstring(L, className);
-    lua_setfield(L, outIdx, "ClassName");
-    lua_pushcfunction(L, ClassFilterMatches, "ClassFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int TableFilter_new(lua_State* L)
-{
-    const int argIdx = luaL_checkinteger(L, 1);
-    const int argc = lua_gettop(L);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "TableFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushinteger(L, argIdx);
-    lua_setfield(L, outIdx, "ArgIndex");
-    if (argc >= 2)
-    {
-        lua_pushvalue(L, 2);
-        lua_setfield(L, outIdx, "Key");
-    }
-    lua_pushboolean(L, argc >= 3);
-    lua_setfield(L, outIdx, "HasValue");
-    if (argc >= 3)
-    {
-        lua_pushvalue(L, 3);
-        lua_setfield(L, outIdx, "Value");
-    }
-    lua_pushcfunction(L, TableFilterMatches, "TableFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int FunctionFilter_new(lua_State* L)
-{
-    const int argIdx = luaL_checkinteger(L, 1);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "FunctionFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushinteger(L, argIdx);
-    lua_setfield(L, outIdx, "ArgIndex");
-    lua_pushcfunction(L, FunctionFilterMatches, "FunctionFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int NumberFilter_new(lua_State* L)
-{
-    const int argIdx = luaL_checkinteger(L, 1);
-    const int argc = lua_gettop(L);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "NumberFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushinteger(L, argIdx);
-    lua_setfield(L, outIdx, "ArgIndex");
-    if (argc >= 2 && lua_isnumber(L, 2))
-    {
-        lua_pushnumber(L, lua_tonumber(L, 2));
-        lua_setfield(L, outIdx, "Min");
-    }
-    if (argc >= 3 && lua_isnumber(L, 3))
-    {
-        lua_pushnumber(L, lua_tonumber(L, 3));
-        lua_setfield(L, outIdx, "Max");
-    }
-    lua_pushcfunction(L, NumberFilterMatches, "NumberFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int StringFilter_new(lua_State* L)
-{
-    const int argIdx = luaL_checkinteger(L, 1);
-    const int argc = lua_gettop(L);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "StringFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushinteger(L, argIdx);
-    lua_setfield(L, outIdx, "ArgIndex");
-    if (argc >= 2 && lua_isstring(L, 2))
-    {
-        lua_pushvalue(L, 2);
-        lua_setfield(L, outIdx, "Text");
-    }
-    lua_pushboolean(L, argc >= 3 && lua_toboolean(L, 3) != 0);
-    lua_setfield(L, outIdx, "Substring");
-    lua_pushcfunction(L, StringFilterMatches, "StringFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int ThreadFilter_new(lua_State* L)
-{
-    const int argIdx = luaL_checkinteger(L, 1);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "ThreadFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushinteger(L, argIdx);
-    lua_setfield(L, outIdx, "ArgIndex");
-    lua_pushcfunction(L, ThreadFilterMatches, "ThreadFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int BooleanFilter_new(lua_State* L)
-{
-    const int argIdx = luaL_checkinteger(L, 1);
-    const int argc = lua_gettop(L);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "BooleanFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushinteger(L, argIdx);
-    lua_setfield(L, outIdx, "ArgIndex");
-    if (argc >= 2 && lua_isboolean(L, 2))
-    {
-        lua_pushboolean(L, lua_toboolean(L, 2));
-        lua_setfield(L, outIdx, "Expected");
-    }
-    lua_pushcfunction(L, BooleanFilterMatches, "BooleanFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int NilFilter_new(lua_State* L)
-{
-    const int argIdx = luaL_checkinteger(L, 1);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "NilFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushinteger(L, argIdx);
-    lua_setfield(L, outIdx, "ArgIndex");
-    lua_pushcfunction(L, NilFilterMatches, "NilFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int CustomFilter_new(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TFUNCTION);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "CustomFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushvalue(L, 1);
-    lua_setfield(L, outIdx, "Predicate");
-    lua_pushcfunction(L, CustomFilterMatches, "CustomFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int RangeFilterMatches(lua_State* L)
-{
-    return NumberFilterMatches(L);
-}
-
-static int LengthFilterMatches(lua_State* L)
-{
-    lua_getfield(L, 1, "ArgIndex");
-    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    const int targetStack = 1 + argIdx;
-    if (argIdx < 1 || targetStack > lua_gettop(L))
-    {
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    const int t = lua_type(L, targetStack);
-    if (t != LUA_TSTRING && t != LUA_TTABLE)
-    {
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    const size_t len = lua_objlen(L, targetStack);
-    lua_getfield(L, 1, "Min");
-    if (lua_isnumber(L, -1) && static_cast<double>(len) < lua_tonumber(L, -1))
-    {
-        lua_pop(L, 1);
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    lua_pop(L, 1);
-    lua_getfield(L, 1, "Max");
-    if (lua_isnumber(L, -1) && static_cast<double>(len) > lua_tonumber(L, -1))
-    {
-        lua_pop(L, 1);
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    lua_pop(L, 1);
-    lua_pushboolean(L, 1);
-    return 1;
-}
-
-static int MetatableFilterMatches(lua_State* L)
-{
-    lua_getfield(L, 1, "ArgIndex");
-    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    const int targetStack = 1 + argIdx;
-    if (argIdx < 1 || targetStack > lua_gettop(L) || !lua_getmetatable(L, targetStack))
-    {
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    lua_getfield(L, 1, "Metatable");
-    if (lua_isnil(L, -1))
-    {
-        lua_pop(L, 2);
-        lua_pushboolean(L, 1);
-        return 1;
-    }
-    const int eq = lua_rawequal(L, -1, -2);
-    lua_pop(L, 2);
-    lua_pushboolean(L, eq);
-    return 1;
-}
-
-static int UpvalueFilterMatches(lua_State* L)
-{
-    lua_getfield(L, 1, "ArgIndex");
-    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    const int targetStack = 1 + argIdx;
-    if (argIdx < 1 || targetStack > lua_gettop(L) || !lua_isfunction(L, targetStack))
-    {
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    Closure* cl = clvalue(luaA_toobject(L, targetStack));
-    lua_getfield(L, 1, "Count");
-    const int expected = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    lua_pushboolean(L, cl && cl->nupvalues == expected);
-    return 1;
-}
-
-static int RangeFilter_new(lua_State* L)
-{
-    const int argIdx = luaL_checkinteger(L, 1);
-    const double minVal = luaL_checknumber(L, 2);
-    const double maxVal = luaL_checknumber(L, 3);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "RangeFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushinteger(L, argIdx);
-    lua_setfield(L, outIdx, "ArgIndex");
-    lua_pushnumber(L, minVal);
-    lua_setfield(L, outIdx, "Min");
-    lua_pushnumber(L, maxVal);
-    lua_setfield(L, outIdx, "Max");
-    lua_pushcfunction(L, RangeFilterMatches, "RangeFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int LengthFilter_new(lua_State* L)
-{
-    const int argIdx = luaL_checkinteger(L, 1);
-    const int argc = lua_gettop(L);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "LengthFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushinteger(L, argIdx);
-    lua_setfield(L, outIdx, "ArgIndex");
-    if (argc >= 2 && lua_isnumber(L, 2))
-    {
-        lua_pushnumber(L, lua_tonumber(L, 2));
-        lua_setfield(L, outIdx, "Min");
-    }
-    if (argc >= 3 && lua_isnumber(L, 3))
-    {
-        lua_pushnumber(L, lua_tonumber(L, 3));
-        lua_setfield(L, outIdx, "Max");
-    }
-    lua_pushcfunction(L, LengthFilterMatches, "LengthFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int MetatableFilter_new(lua_State* L)
-{
-    const int argIdx = luaL_checkinteger(L, 1);
-    const int argc = lua_gettop(L);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "MetatableFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushinteger(L, argIdx);
-    lua_setfield(L, outIdx, "ArgIndex");
-    if (argc >= 2 && lua_istable(L, 2))
-    {
-        lua_pushvalue(L, 2);
-        lua_setfield(L, outIdx, "Metatable");
-    }
-    lua_pushcfunction(L, MetatableFilterMatches, "MetatableFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int UpvalueFilter_new(lua_State* L)
-{
-    const int argIdx = luaL_checkinteger(L, 1);
-    const int count = luaL_checkinteger(L, 2);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "UpvalueFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushinteger(L, argIdx);
-    lua_setfield(L, outIdx, "ArgIndex");
-    lua_pushinteger(L, count);
-    lua_setfield(L, outIdx, "Count");
-    lua_pushcfunction(L, UpvalueFilterMatches, "UpvalueFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int InequalityFilterMatches(lua_State* L)
-{
-    lua_getfield(L, 1, "ArgIndex");
-    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    const int targetStack = 1 + argIdx;
-    if (argIdx < 1 || targetStack > lua_gettop(L))
-    {
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    lua_getfield(L, 1, "Value");
-    const int eq = lua_equal(L, targetStack, -1);
-    lua_pop(L, 1);
-    lua_pushboolean(L, eq == 0);
-    return 1;
-}
-
-static int GreaterThanFilterMatches(lua_State* L)
-{
-    lua_getfield(L, 1, "ArgIndex");
-    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    const int targetStack = 1 + argIdx;
-    if (argIdx < 1 || targetStack > lua_gettop(L) || !lua_isnumber(L, targetStack))
-    {
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    lua_getfield(L, 1, "Threshold");
-    const double th = lua_tonumber(L, -1);
-    lua_pop(L, 1);
-    lua_pushboolean(L, lua_tonumber(L, targetStack) > th);
-    return 1;
-}
-
-static int LessThanFilterMatches(lua_State* L)
-{
-    lua_getfield(L, 1, "ArgIndex");
-    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    const int targetStack = 1 + argIdx;
-    if (argIdx < 1 || targetStack > lua_gettop(L) || !lua_isnumber(L, targetStack))
-    {
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    lua_getfield(L, 1, "Threshold");
-    const double th = lua_tonumber(L, -1);
-    lua_pop(L, 1);
-    lua_pushboolean(L, lua_tonumber(L, targetStack) < th);
-    return 1;
-}
-
-static int CallableFilterMatches(lua_State* L)
-{
-    lua_getfield(L, 1, "ArgIndex");
-    const int argIdx = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    const int targetStack = 1 + argIdx;
-    if (argIdx < 1 || targetStack > lua_gettop(L))
-    {
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    if (lua_isfunction(L, targetStack))
-    {
-        lua_pushboolean(L, 1);
-        return 1;
-    }
-    if (lua_getmetatable(L, targetStack))
-    {
-        lua_getfield(L, -1, "__call");
-        const bool hasCall = !lua_isnil(L, -1);
-        lua_pop(L, 2);
-        lua_pushboolean(L, hasCall);
-        return 1;
-    }
-    lua_pushboolean(L, 0);
-    return 1;
-}
-
-static int EqualityFilter_new(lua_State* L)
-{
-    const int argIdx = luaL_checkinteger(L, 1);
-    luaL_checkany(L, 2);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "EqualityFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushinteger(L, argIdx);
-    lua_setfield(L, outIdx, "ArgIndex");
-    lua_pushvalue(L, 2);
-    lua_setfield(L, outIdx, "Value");
-    lua_pushcfunction(L, ArgFilterMatches, "EqualityFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int InequalityFilter_new(lua_State* L)
-{
-    const int argIdx = luaL_checkinteger(L, 1);
-    luaL_checkany(L, 2);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "InequalityFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushinteger(L, argIdx);
-    lua_setfield(L, outIdx, "ArgIndex");
-    lua_pushvalue(L, 2);
-    lua_setfield(L, outIdx, "Value");
-    lua_pushcfunction(L, InequalityFilterMatches, "InequalityFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int GreaterThanFilter_new(lua_State* L)
-{
-    const int argIdx = luaL_checkinteger(L, 1);
-    const double th = luaL_checknumber(L, 2);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "GreaterThanFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushinteger(L, argIdx);
-    lua_setfield(L, outIdx, "ArgIndex");
-    lua_pushnumber(L, th);
-    lua_setfield(L, outIdx, "Threshold");
-    lua_pushcfunction(L, GreaterThanFilterMatches, "GreaterThanFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int LessThanFilter_new(lua_State* L)
-{
-    const int argIdx = luaL_checkinteger(L, 1);
-    const double th = luaL_checknumber(L, 2);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "LessThanFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushinteger(L, argIdx);
-    lua_setfield(L, outIdx, "ArgIndex");
-    lua_pushnumber(L, th);
-    lua_setfield(L, outIdx, "Threshold");
-    lua_pushcfunction(L, LessThanFilterMatches, "LessThanFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int CallableFilter_new(lua_State* L)
-{
-    const int argIdx = luaL_checkinteger(L, 1);
-    lua_newtable(L);
-    const int outIdx = lua_gettop(L);
-    lua_pushstring(L, "CallableFilter");
-    lua_setfield(L, outIdx, "Type");
-    lua_pushinteger(L, argIdx);
-    lua_setfield(L, outIdx, "ArgIndex");
-    lua_pushcfunction(L, CallableFilterMatches, "CallableFilter");
-    lua_setfield(L, outIdx, "Matches");
-    AttachFilterMeta(L, outIdx);
-    return 1;
-}
-
-static int getclosureinfo(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TFUNCTION);
-    Closure* cl = clvalue(luaA_toobject(L, 1));
-    lua_newtable(L);
-    const int tbl = lua_gettop(L);
-    lua_pushboolean(L, cl->isC != 0);
-    lua_setfield(L, tbl, "is_c");
-    lua_pushboolean(L, cl->isC == 0);
-    lua_setfield(L, tbl, "is_l");
-    lua_pushboolean(L, Closures::IsExecutorClosure(cl));
-    lua_setfield(L, tbl, "is_executor");
-    lua_pushinteger(L, cl->nupvalues);
-    lua_setfield(L, tbl, "nups");
-    if (cl->isC)
-    {
-        lua_pushstring(L, (cl->c.debugname && cl->c.debugname->data) ? cl->c.debugname->data : "");
-        lua_setfield(L, tbl, "name");
-        lua_pushinteger(L, 0);
-        lua_setfield(L, tbl, "nparams");
-        lua_pushboolean(L, 1);
-        lua_setfield(L, tbl, "is_vararg");
-    }
-    else if (cl->l.p)
-    {
-        Proto* p = cl->l.p;
-        lua_pushstring(L, (p->debugname && p->debugname->data) ? p->debugname->data : "");
-        lua_setfield(L, tbl, "name");
-        lua_pushinteger(L, p->numparams);
-        lua_setfield(L, tbl, "nparams");
-        lua_pushboolean(L, p->is_vararg != 0);
-        lua_setfield(L, tbl, "is_vararg");
-        lua_pushinteger(L, p->linedefined);
-        lua_setfield(L, tbl, "linedefined");
-        lua_pushstring(L, (p->source && p->source->data) ? p->source->data : "");
-        lua_setfield(L, tbl, "source");
-    }
-    return 1;
-}
-
-static int FilterCtorCall(lua_State* L)
-{
-    lua_getfield(L, 1, "new");
-    if (!lua_isfunction(L, -1))
-    {
-        lua_pop(L, 1);
-        lua_pushnil(L);
-        return 1;
-    }
-    const int top = lua_gettop(L);
-    lua_replace(L, 1);
-    lua_call(L, top - 1, 1);
-    return 1;
-}
-
-static void RegisterFilterClass(lua_State* L, const char* name, lua_CFunction ctor)
-{
-    lua_newtable(L);
-    const int tbl = lua_gettop(L);
-    lua_pushcfunction(L, ctor, name);
-    lua_setfield(L, tbl, "new");
-    lua_newtable(L);
-    lua_pushcfunction(L, FilterCtorCall, name);
-    lua_setfield(L, -2, "__call");
-    lua_setmetatable(L, tbl);
-    lua_setglobal(L, name);
-}
-
-static int getfilter(lua_State* L)
-{
-    if (lua_isnoneornil(L, 1))
-    {
-        lua_getglobal(L, "FilterBase");
-        return 1;
-    }
-    const char* name = luaL_checkstring(L, 1);
-    lua_getglobal(L, name);
-    return 1;
-}
-
 void register_lib(lua_State* L)
 {
     if (!L)
@@ -4553,16 +3652,12 @@ void register_lib(lua_State* L)
     Environment->make_global(L, ("is_our_thread"), isexecutorthread, Script::funcnameinc++);
     Environment->make_global(L, ("getscriptglobals"), getscriptglobals, Script::funcnameinc++);
     Environment->make_global(L, ("getscriptfromthread"), getscriptfromthread, Script::funcnameinc++);
-    Environment->make_global(L, ("getscriptfromfunction"), getscriptfromfunction, Script::funcnameinc++);
-    Environment->make_global(L, ("get_script_from_function"), getscriptfromfunction, Script::funcnameinc++);
     Environment->make_global(L, ("getscripts"), getscripts, Script::funcnameinc++);
     Environment->make_global(L, ("getrenv"), getrenv, Script::funcnameinc++);
     Environment->make_global(L, ("getscripthash"), getscripthash, Script::funcnameinc++);
     Environment->make_global(L, ("filtergc"), filtergc, Script::funcnameinc++);
     Environment->make_global(L, ("getcallingscript"), getcallingscript, Script::funcnameinc++);
     Environment->make_global(L, ("getgc"), getgc, Script::funcnameinc++);
-    Environment->make_global(L, ("runbytecode"), runbytecode, Script::funcnameinc++);
-    Environment->make_global(L, ("collectgarbage"), collectgarbage, Script::funcnameinc++);
     Environment->make_global(L, ("getsenv"), getsenv, Script::funcnameinc++);
     Environment->make_global(L, ("getmenv"), getmenv, Script::funcnameinc++);
     Environment->make_global(L, ("getscriptclosure"), getscriptclosure, Script::funcnameinc++);
@@ -4573,48 +3668,5 @@ void register_lib(lua_State* L)
     Environment->make_global(L, ("dumpstring"), getscriptbytecode, Script::funcnameinc++);
     Environment->make_global(L, ("disassemble"), disassemble, Script::funcnameinc++);
     Environment->make_global(L, ("getallthreads"), getallthreads, Script::funcnameinc++);
-    RegisterFilterClass(L, "AnyFilter", AnyFilter_new);
-    RegisterFilterClass(L, "AllFilter", AllFilter_new);
-    RegisterFilterClass(L, "NotFilter", NotFilter_new);
-    RegisterFilterClass(L, "TypeFilter", TypeFilter_new);
-    RegisterFilterClass(L, "NamecallFilter", NamecallFilter_new);
-    RegisterFilterClass(L, "InstanceFilter", InstanceFilter_new);
-    RegisterFilterClass(L, "UserdataFilter", UserdataFilter_new);
-    RegisterFilterClass(L, "ArgFilter", ArgFilter_new);
-    RegisterFilterClass(L, "ClassFilter", ClassFilter_new);
-    RegisterFilterClass(L, "TableFilter", TableFilter_new);
-    RegisterFilterClass(L, "FunctionFilter", FunctionFilter_new);
-    RegisterFilterClass(L, "ClosureFilter", FunctionFilter_new);
-    RegisterFilterClass(L, "NumberFilter", NumberFilter_new);
-    RegisterFilterClass(L, "StringFilter", StringFilter_new);
-    RegisterFilterClass(L, "ThreadFilter", ThreadFilter_new);
-    RegisterFilterClass(L, "BooleanFilter", BooleanFilter_new);
-    RegisterFilterClass(L, "NilFilter", NilFilter_new);
-    RegisterFilterClass(L, "CustomFilter", CustomFilter_new);
-    RegisterFilterClass(L, "RangeFilter", RangeFilter_new);
-    RegisterFilterClass(L, "LengthFilter", LengthFilter_new);
-    RegisterFilterClass(L, "MetatableFilter", MetatableFilter_new);
-    RegisterFilterClass(L, "UpvalueFilter", UpvalueFilter_new);
-    RegisterFilterClass(L, "EqualityFilter", EqualityFilter_new);
-    RegisterFilterClass(L, "InequalityFilter", InequalityFilter_new);
-    RegisterFilterClass(L, "GreaterThanFilter", GreaterThanFilter_new);
-    RegisterFilterClass(L, "LessThanFilter", LessThanFilter_new);
-    RegisterFilterClass(L, "CallableFilter", CallableFilter_new);
-    lua_newtable(L);
-    const char* filterNames[] = {
-        "AnyFilter",         "AllFilter",      "NotFilter",       "TypeFilter",    "NamecallFilter", "InstanceFilter",
-        "UserdataFilter",    "ArgFilter",      "ClassFilter",     "TableFilter",   "FunctionFilter", "ClosureFilter",
-        "NumberFilter",      "StringFilter",   "ThreadFilter",    "BooleanFilter", "NilFilter",      "CustomFilter",
-        "RangeFilter",       "LengthFilter",   "MetatableFilter", "UpvalueFilter", "EqualityFilter", "InequalityFilter",
-        "GreaterThanFilter", "LessThanFilter", "CallableFilter"};
-    for (const char* fname : filterNames)
-    {
-        lua_getglobal(L, fname);
-        lua_setfield(L, -2, fname);
-    }
-    lua_setglobal(L, "FilterBase");
-    Environment->make_global(L, ("getfilter"), getfilter, Script::funcnameinc++);
-    Environment->make_global(L, ("getclosureinfo"), getclosureinfo, Script::funcnameinc++);
-    Environment->make_global(L, ("get_closure_info"), getclosureinfo, Script::funcnameinc++);
 }
 } // namespace Script

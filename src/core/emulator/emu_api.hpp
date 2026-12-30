@@ -1,33 +1,20 @@
 #pragma once
 
-// Control ABI between the emulator (RobloxPlayerBeta.dll) and the module
-// (Module.dll). The emulator owns one static instance and hands the pointer to
-// the module right after LoadLibraryW, so the module never resolves the
-// emulator through the loader: stealth wipes the PE headers and the LDR entry,
-// which makes GetModuleHandleW / GetProcAddress useless for it.
-//
-// The emulator build reads this header from module/src/core/emulator; keep the
-// struct layout and the export name stable, both sides are compiled apart.
-
+// Same synchronized Control ABI v4 header for Module-master.
 #include <cstdint>
 
-namespace orion::emu_api
+namespace haze::emu_api
 {
 
-// Version 2 appends telemetry queries after the v1 Api prefix. Version 3
-// appends the RakNet tap queries after the v2 fields. The prefix layout is
-// unchanged so older consumers still read valid leading fields.
-inline constexpr uint32_t VERSION = 3;
-inline constexpr const char* ATTACH_EXPORT = "orion_emu_attach";
+inline constexpr uint32_t VERSION = 4;
+inline constexpr const char* ATTACH_EXPORT = "haze_emu_attach";
 
-// When a flag actually changes behaviour.
 enum class Effect : int32_t
 {
-    Live = 0,       // takes effect the moment it is set
-    NextAttach = 1, // stored now, applied when the client is launched again
+    Live = 0,
+    NextAttach = 1,
 };
 
-// Return codes of Api::flag_set.
 enum FlagResult : int32_t
 {
     FLAG_LIVE = 1,
@@ -91,8 +78,6 @@ struct Telemetry
     uint32_t nt_mismatches;
     uint32_t nt_thunk_bad;
 
-    // Bit 0: response boost active. Bit 1: ntdll patches intact.
-    // Bit 2: emulator hook/patch records intact.
     uint32_t health_flags;
 
     uint32_t mod_trust_checks;
@@ -121,8 +106,6 @@ struct Telemetry
     uint32_t peb_audit_checks;
     uint32_t peb_audit_relinked;
 
-    // v3 (schema 6): passive RakNet datagram tap summary. The tap only reads
-    // caller buffers and never alters Winsock arguments, buffers or results.
     uint64_t tap_send_bytes;
     uint64_t tap_recv_bytes;
     uint32_t tap_send_datagrams;
@@ -138,7 +121,7 @@ struct Telemetry
     uint32_t tap_overlapped_completed;
     uint32_t tap_overlapped_skipped;
     uint32_t tap_pending_overflows;
-    uint32_t tap_top_app_id; // 0xFFFFFFFF when no app packet has been parsed
+    uint32_t tap_top_app_id;
     uint32_t tap_top_app_count;
 };
 
@@ -166,14 +149,33 @@ struct TapEvent
     uint32_t datagram_seq;
     uint16_t frame_index;
     uint16_t app_len;
-    uint8_t direction;   // 0 send, 1 recv
-    uint8_t flags;       // RakNet datagram flags byte
-    uint8_t reliability; // encapsulated frame reliability (0..7)
-    uint8_t app_id;      // inner app packet id (after ID_TIMESTAMP when present)
-    uint8_t split;       // 1 when the frame carried the split header
+    uint8_t direction;
+    uint8_t flags;
+    uint8_t reliability;
+    uint8_t app_id;
+    uint8_t split;
     uint8_t reserved[3];
 };
 static_assert(sizeof(TapEvent) == 32);
+
+struct AuthSnapshot
+{
+    uint32_t size;
+    uint32_t verified;
+    uint32_t flags;
+    uint32_t reserved;
+    uint64_t issued_at;
+    uint64_t expires_at;
+    uint64_t lease_until;
+    char key_id[48];
+    char key_prefix[48];
+    char tier[24];
+    char session_id[48];
+    char hwid_hash[72];
+    char auth_url[256];
+    char payload[320];
+    char signature[136];
+};
 
 struct Api
 {
@@ -181,42 +183,30 @@ struct Api
     uint32_t flag_count;
     const FlagInfo* flags;
 
-    // 1 or 0, FLAG_UNKNOWN when the name is not in flags.
     int (*flag_get)(const char* name);
-    // FlagResult. Never throws, never blocks on the console thread.
     int (*flag_set)(const char* name, int value);
 
     uint32_t (*seed)(void);
-    // -1 when the profile string is empty or longer than 255 bytes.
     int (*seed_set)(const char* profile);
 
-    // open: 1 show, 0 hide, -1 query. Returns 1 open, 0 closed, -2 when the
-    // console driver is unavailable.
     int (*console)(int open);
-
-    // Snapshot of emu_status.txt as text. Returns bytes written, -1 on overflow
-    // or when no snapshot can be produced.
     int (*status)(char* out, uint32_t cap);
 
     const char* build;
     const char* (*module_status)(void);
 
-    // v2 appended telemetry queries. Returns 1 on success, 0 on invalid args.
     int (*telemetry)(Telemetry* out);
-    // Copies up to cap recent events (oldest first); returns count copied.
     uint32_t (*recent_events)(TelemetryEvent* out, uint32_t cap);
-    // Same ring with a source bitmask (0 = any) and exact kind (0xFFFFFFFF = any).
     uint32_t (*recent_events_filter)(uint32_t source_mask, uint32_t kind, TelemetryEvent* out, uint32_t cap);
 
-    // v3 appended RakNet read-only tap queries. Copies up to cap recent parsed
-    // app-packet events (oldest first, newest kept); returns count copied.
     uint32_t (*tap_recent)(TapEvent* out, uint32_t cap);
-    // Copies app-id histogram slots [0, min(cap, 256)); returns slots written.
     uint32_t (*tap_histogram)(uint32_t* out, uint32_t cap);
+
+    int (*auth_info)(AuthSnapshot* out);
 };
 
 static_assert(sizeof(TelemetryEvent) == 64);
 
 using AttachFn = void (*)(const Api*);
 
-} // namespace orion::emu_api
+} // namespace haze::emu_api

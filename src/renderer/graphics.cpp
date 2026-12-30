@@ -8,7 +8,6 @@
 #include "core/scheduler/scheduler.hpp"
 #include "renderer/render_chain.hpp"
 #include "renderer/ui/blaze_theme.hpp"
-#include "renderer/ui/planet_bg.hpp"
 #include "renderer/ui/poppins_fonts.hpp"
 #include "renderer/ui/ui.hpp"
 
@@ -28,24 +27,6 @@
 #pragma comment(lib, "windowscodecs.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "d3dcompiler.lib")
-
-// Entry sound: assets/Entry.mp3 baked into the binary (see entry_audio.hpp).
-#include "entry_audio.hpp"
-
-#include <mfapi.h>
-#include <mfplay.h>
-#include <objbase.h>
-
-#pragma comment(lib, "mfplat.lib")
-#pragma comment(lib, "mfplay.lib")
-
-#include <algorithm>
-#include <cfloat>
-#include <cmath>
-#include <cstring>
-#include <string>
-#include <vector>
-#pragma comment(lib, "winmm.lib")
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 
@@ -755,7 +736,7 @@ namespace
 {
 std::string g_clipboard_fallback;
 
-const char* OrionGetClipboardText(void*)
+const char* HazeGetClipboardText(void*)
 {
     for (int attempt = 0; attempt < 8; ++attempt)
     {
@@ -787,7 +768,7 @@ const char* OrionGetClipboardText(void*)
     return g_clipboard_fallback.c_str();
 }
 
-void OrionSetClipboardText(void*, const char* text)
+void HazeSetClipboardText(void*, const char* text)
 {
     if (!text)
         text = "";
@@ -827,7 +808,7 @@ bool module::core::graphics::c_graphics::initialize_imgui()
     ImGui::CreateContext();
 
     ImGuiIO& io = ImGui::GetIO();
-    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable | ImGuiConfigFlags_NoMouseCursorChange;
     io.ConfigDockingWithShift = false;
     io.ConfigDockingTransparentPayload = true;
     io.IniFilename = nullptr;
@@ -851,8 +832,8 @@ bool module::core::graphics::c_graphics::initialize_imgui()
     }
 
     ImGui_ImplWin32_Init(window_handle);
-    io.GetClipboardTextFn = OrionGetClipboardText;
-    io.SetClipboardTextFn = OrionSetClipboardText;
+    io.GetClipboardTextFn = HazeGetClipboardText;
+    io.SetClipboardTextFn = HazeSetClipboardText;
     io.ClipboardUserData = nullptr;
     ImGui_ImplDX11_Init(d3d11_device, d3d11_devicecontext);
 
@@ -1097,32 +1078,6 @@ bool module::core::graphics::c_graphics::initialize_imgui()
         }
     }
 
-    // Welcome splash planet backdrop (RGBA, transparent background).
-    {
-        D3D11_TEXTURE2D_DESC desc{};
-        desc.Width = (UINT)ui::planet_bg_width;
-        desc.Height = (UINT)ui::planet_bg_height;
-        desc.MipLevels = 1;
-        desc.ArraySize = 1;
-        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        desc.SampleDesc.Count = 1;
-        desc.Usage = D3D11_USAGE_IMMUTABLE;
-        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-
-        D3D11_SUBRESOURCE_DATA data{};
-        data.pSysMem = ui::planet_bg_rgba;
-        data.SysMemPitch = (UINT)ui::planet_bg_width * 4;
-
-        ID3D11Texture2D* texture = nullptr;
-        if (SUCCEEDED(d3d11_device->CreateTexture2D(&desc, &data, &texture)))
-        {
-            ID3D11ShaderResourceView* view = nullptr;
-            if (SUCCEEDED(d3d11_device->CreateShaderResourceView(texture, nullptr, &view)))
-                ui::c_ui::planet_bg_texture = view;
-            texture->Release();
-        }
-    }
-
     // Same again for the Roblox class-icon atlas the Explorer rows draw from.
     {
         D3D11_TEXTURE2D_DESC desc{};
@@ -1149,11 +1104,11 @@ bool module::core::graphics::c_graphics::initialize_imgui()
         }
     }
 
-    // And the hi-res Orion mark (drawn larger than any atlas cell allows).
+    // And the hi-res Haze mark (drawn larger than any atlas cell allows).
     {
         D3D11_TEXTURE2D_DESC desc{};
-        desc.Width = (UINT)ui::orion_mark_width;
-        desc.Height = (UINT)ui::orion_mark_height;
+        desc.Width = (UINT)ui::haze_mark_width;
+        desc.Height = (UINT)ui::haze_mark_height;
         desc.MipLevels = 1;
         desc.ArraySize = 1;
         desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -1162,15 +1117,15 @@ bool module::core::graphics::c_graphics::initialize_imgui()
         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
         D3D11_SUBRESOURCE_DATA data{};
-        data.pSysMem = ui::orion_mark_rgba;
-        data.SysMemPitch = (UINT)ui::orion_mark_width * 4;
+        data.pSysMem = ui::haze_mark_rgba;
+        data.SysMemPitch = (UINT)ui::haze_mark_width * 4;
 
         ID3D11Texture2D* texture = nullptr;
         if (SUCCEEDED(d3d11_device->CreateTexture2D(&desc, &data, &texture)))
         {
             ID3D11ShaderResourceView* view = nullptr;
             if (SUCCEEDED(d3d11_device->CreateShaderResourceView(texture, nullptr, &view)))
-                ui::c_ui::orion_mark_atlas = view;
+                ui::c_ui::haze_mark_atlas = view;
             texture->Release();
         }
     }
@@ -1180,153 +1135,25 @@ bool module::core::graphics::c_graphics::initialize_imgui()
     return true;
 }
 
-// ─── Entry sound ─────────────────────────────────────────────────────────────
-// winmm has no in-memory MP3 playback, so the embedded Entry.mp3 is written to a temp
-// file and played through MCI. The file is removed again when the splash ends.
 namespace
 {
-std::wstring s_entry_path;
-bool s_entry_playing = false;
-bool s_mf_started = false;
-IMFPMediaPlayer* s_entry_player = nullptr;
-
-void entry_audio_stop();
-bool entry_mf_ensure();
-
-bool entry_mf_ensure()
+void update_overlay_cursor_and_focus(bool cursor_active, bool ui_capture, module::core::graphics::c_graphics* g)
 {
-    if (s_mf_started)
-        return true;
-    // The render thread may already own a COM apartment; MTA mismatch is not fatal.
-    const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (FAILED(co) && co != RPC_E_CHANGED_MODE)
+    static bool last_cursor_active = false;
+    if (cursor_active != last_cursor_active)
     {
-        LOGF("Graphics", "Entry audio: CoInitializeEx failed (0x%08lX)", static_cast<unsigned long>(co));
-        return false;
+        last_cursor_active = cursor_active;
+        set_overlay_cursor(cursor_active);
     }
-    const HRESULT hr = MFStartup(MF_VERSION);
-    if (FAILED(hr))
+    static bool last_ui_capture = false;
+    if (ui_capture != last_ui_capture && g && g->org_window_proc && g->window_handle)
     {
-        LOGF("Graphics", "Entry audio: MFStartup failed (0x%08lX)", static_cast<unsigned long>(hr));
-        return false;
+        last_ui_capture = ui_capture;
+        if (ui_capture)
+            CallWindowProc(g->org_window_proc, g->window_handle, WM_KILLFOCUS, 0, 0);
+        else
+            CallWindowProc(g->org_window_proc, g->window_handle, WM_SETFOCUS, 0, 0);
     }
-    s_mf_started = true;
-    return true;
-}
-
-void entry_audio_start()
-{
-    if (s_entry_player)
-        entry_audio_stop();
-
-    wchar_t tmp[MAX_PATH]{};
-    const DWORD n = GetTempPathW(MAX_PATH, tmp);
-    if (n == 0 || n >= MAX_PATH)
-    {
-        LOGF("Graphics", "Entry audio: GetTempPath failed (gle=%lu)", GetLastError());
-        return;
-    }
-    s_entry_path = std::wstring(tmp) + L"orion_entry_" + std::to_wstring(GetCurrentProcessId()) + L".mp3";
-    HANDLE file =
-        CreateFileW(s_entry_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
-    if (file == INVALID_HANDLE_VALUE)
-    {
-        LOGF("Graphics", "Entry audio: cannot create temp file (gle=%lu)", GetLastError());
-        s_entry_path.clear();
-        return;
-    }
-    DWORD written = 0;
-    const BOOL ok = WriteFile(file, kEntryMp3, static_cast<DWORD>(kEntryMp3Size), &written, nullptr);
-    CloseHandle(file);
-    if (!ok || written != kEntryMp3Size)
-    {
-        LOGF("Graphics", "Entry audio: temp file write failed (gle=%lu)", GetLastError());
-        DeleteFileW(s_entry_path.c_str());
-        s_entry_path.clear();
-        return;
-    }
-    if (!entry_mf_ensure())
-    {
-        DeleteFileW(s_entry_path.c_str());
-        s_entry_path.clear();
-        return;
-    }
-    IMFPMediaPlayer* player = nullptr;
-    const HRESULT hr = MFPCreateMediaPlayer(s_entry_path.c_str(), TRUE, MFP_OPTION_NONE, nullptr, nullptr, &player);
-    if (FAILED(hr) || !player)
-    {
-        LOGF("Graphics", "Entry audio: MFPCreateMediaPlayer failed (0x%08lX)", static_cast<unsigned long>(hr));
-        DeleteFileW(s_entry_path.c_str());
-        s_entry_path.clear();
-        return;
-    }
-    s_entry_player = player;
-    s_entry_playing = true;
-    LOGF("Graphics", "Entry audio: playing Entry.mp3 (%lu bytes)", static_cast<unsigned long>(kEntryMp3Size));
-}
-
-void entry_audio_stop()
-{
-    if (s_entry_player)
-    {
-        s_entry_player->Stop();
-        s_entry_player->Shutdown();
-        s_entry_player->Release();
-        s_entry_player = nullptr;
-    }
-    s_entry_playing = false;
-    if (!s_entry_path.empty())
-        DeleteFileW(s_entry_path.c_str());
-    s_entry_path.clear();
-}
-} // namespace
-
-// ─── Shooting star data ──────────────────────────────────────────────────────
-// Fixed pool initialized once; zero per-frame heap traffic.
-namespace
-{
-constexpr int kStarCount = 28;
-
-struct ShootingStar
-{
-    float x, y;       // normalized [0,1] start pos (re-mapped to screen each frame)
-    float dx, dy;     // velocity in normalized units per second
-    float length;     // trail length in normalized screen-width units
-    float speed;      // scalar multiplier
-    float phase;      // stagger offset so they don't all start at once (seconds)
-    float brightness; // base brightness [0.6, 1.0]
-};
-
-static ShootingStar s_stars[kStarCount];
-static bool s_stars_init = false;
-
-// Tiny deterministic LCG — no stdlib rand, no seeding needed.
-inline float lcg_next(unsigned& s)
-{
-    s = s * 1664525u + 1013904223u;
-    return static_cast<float>(s >> 8) / static_cast<float>(0x00FFFFFFu);
-}
-
-void init_stars()
-{
-    unsigned seed = 0xDEADBEEFu;
-    for (int i = 0; i < kStarCount; ++i)
-    {
-        ShootingStar& st = s_stars[i];
-        // Spawn anywhere across the full viewport width, top 60% vertically.
-        st.x = lcg_next(seed);
-        st.y = lcg_next(seed) * 0.6f;
-        // Angle: mostly rightward and slightly downward (classic meteor streak).
-        const float angle = 0.18f + lcg_next(seed) * 0.22f; // radians [~10°..~23°]
-        const float spd = 0.28f + lcg_next(seed) * 0.38f;   // normalized/s
-        st.dx = cosf(angle) * spd;
-        st.dy = sinf(angle) * spd;
-        st.length = 0.06f + lcg_next(seed) * 0.10f;
-        st.speed = 1.0f;
-        st.phase = lcg_next(seed) * 4.5f; // spread over the first 4.5 s
-        st.brightness = 0.60f + lcg_next(seed) * 0.40f;
-    }
-    s_stars_init = true;
 }
 } // namespace
 
@@ -1349,17 +1176,18 @@ HRESULT WINAPI module::core::graphics::c_graphics::hk_present(IDXGISwapChain* sw
 
     // Idle fast path: while no overlay/notification/script can be visible there
     // is no reason to pay for a full ImGui + DX11 frame on every Present.
-    const bool main_panel_active = internal_ui_enabled && (ui_shown() || ui::c_ui::ui_alpha > 0.001f);
+    const bool main_panel_active = internal_ui_enabled && !module::core::graphics::ui::IsExternalUIMode() &&
+                                   (ui_shown() || ui::c_ui::ui_alpha > 0.001f);
     const bool persistent_overlay = ui::c_ui::has_persistent_overlay();
     const bool lua_windows = internal_ui_enabled && ui::c_ui::has_lua_ui_windows();
     const bool notifications_active = !ImGui::notifications.empty();
     const bool fps_overlay_active = FeatureGates::FpsOverlayEnabled();
     const bool drawing_active = Drawing::HasActiveWork();
     const bool immediate_active = DrawingImmediate::HasOverlayCommands();
-    const bool script_input_active = Shared::AnyUserScriptRequested.load(std::memory_order_acquire);
     if (!main_panel_active && !persistent_overlay && !lua_windows && !notifications_active && !fps_overlay_active &&
-        !drawing_active && !immediate_active && !script_input_active)
+        !drawing_active && !immediate_active)
     {
+        update_overlay_cursor_and_focus(false, false, graphics.get());
         ui::c_ui::backdrop_blur_texture = nullptr;
         const int vsync_override = vsync_override_value();
         if (vsync_override >= 0)
@@ -1390,6 +1218,13 @@ HRESULT WINAPI module::core::graphics::c_graphics::hk_present(IDXGISwapChain* sw
             bb->Release();
         }
     }
+
+    const bool cursor_for_imgui = (internal_ui_enabled && !module::core::graphics::ui::IsExternalUIMode() && ui_shown()) ||
+                                  persistent_overlay;
+    if (cursor_for_imgui)
+        ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+    else
+        ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
 
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
@@ -1488,164 +1323,12 @@ HRESULT WINAPI module::core::graphics::c_graphics::hk_present(IDXGISwapChain* sw
     // Cursor stays visible through the whole overlay lifetime (including persistent tool/script
     // windows when the main UI is hidden). Roblox focus, however, is only taken away while the full
     // internal UI is open: when it is closed, the game gets keyboard focus so WASD works.
-    const bool cursor_active = ui_shown() || ui::c_ui::has_persistent_overlay();
-    static bool last_cursor_active = false;
-    if (cursor_active != last_cursor_active)
-    {
-        last_cursor_active = cursor_active;
-        set_overlay_cursor(cursor_active);
-    }
-    static bool last_ui_capture = false;
-    const bool ui_capture = ui_shown();
-    if (ui_capture != last_ui_capture && graphics->org_window_proc && graphics->window_handle)
-    {
-        last_ui_capture = ui_capture;
-        if (ui_capture)
-            CallWindowProc(graphics->org_window_proc, graphics->window_handle, WM_KILLFOCUS, 0, 0);
-        else
-            CallWindowProc(graphics->org_window_proc, graphics->window_handle, WM_SETFOCUS, 0, 0);
-    }
+    const bool cursor_active = (internal_ui_enabled && !module::core::graphics::ui::IsExternalUIMode() && ui_shown()) ||
+                               ui::c_ui::has_persistent_overlay();
+    const bool ui_capture = panel_allowed && ui_shown();
+    update_overlay_cursor_and_focus(cursor_active, ui_capture, graphics.get());
 
     ImGui::RenderNotifications();
-
-    // ─── Welcome splash with shooting stars ──────────────────────────────────
-    // Total duration: 5 s.  Fade-in: 0.4 s.  Hold: 3.6 s.  Fade-out: 1.0 s.
-    // Stars are pre-baked into s_stars[] so there's no allocation each frame.
-    {
-        constexpr float kDuration = 5.0f;
-        constexpr float kFadeIn = 0.40f;
-        constexpr float kFadeOut = 1.00f;
-
-        static bool splashDone = false;
-        static double splashStart = -1.0;
-
-        if (!splashDone)
-        {
-            if (splashStart < 0.0)
-            {
-                splashStart = ImGui::GetTime();
-                if (!s_stars_init)
-                    init_stars();
-                entry_audio_start();
-            }
-
-            const float elapsed = static_cast<float>(ImGui::GetTime() - splashStart);
-
-            if (elapsed >= kDuration)
-            {
-                splashDone = true;
-                entry_audio_stop();
-            }
-            else
-            {
-                // Smooth-step alpha — no jitter on entry, clean ease on exit.
-                const float fadeIn = std::clamp(elapsed / kFadeIn, 0.0f, 1.0f);
-                const float fadeOut = std::clamp((kDuration - elapsed) / kFadeOut, 0.0f, 1.0f);
-                const float tIn = fadeIn * fadeIn * (3.0f - 2.0f * fadeIn);
-                const float tOut = fadeOut * fadeOut * (3.0f - 2.0f * fadeOut);
-                const float alpha = tIn * tOut;
-
-                ImGuiViewport* vp = ImGui::GetMainViewport();
-                const ImVec2 vMin = vp->Pos;
-                const float vW = vp->Size.x;
-                const float vH = vp->Size.y;
-                ImDrawList* dl = ImGui::GetForegroundDrawList(vp);
-
-                dl->PushClipRect(vMin, ImVec2(vMin.x + vW, vMin.y + vH), true);
-
-                // Dark overlay — lighter than before so stars pop through.
-                dl->AddRectFilled(vMin, ImVec2(vMin.x + vW, vMin.y + vH),
-                                  IM_COL32(0, 0, 0, static_cast<int>(140.0f * alpha)));
-
-                // Planet backdrop behind the splash, centred at the bottom.
-                if (ui::c_ui::planet_bg_texture)
-                {
-                    const float aspect =
-                        static_cast<float>(ui::planet_bg_height) / static_cast<float>(ui::planet_bg_width);
-                    const float pw = vW * 0.62f;
-                    const float ph = pw * aspect;
-                    const ImVec2 pmin(vMin.x + (vW - pw) * 0.5f, vMin.y + vH - ph * 0.86f);
-                    const ImVec2 pmax(pmin.x + pw, pmin.y + ph);
-                    dl->AddImage(reinterpret_cast<ImTextureID>(ui::c_ui::planet_bg_texture), pmin, pmax, ImVec2(0, 0),
-                                 ImVec2(1, 1), IM_COL32(255, 255, 255, static_cast<int>(235.0f * alpha)));
-                }
-
-                // ── Shooting stars ────────────────────────────────────────────
-                // Each star has a phase offset; it only appears once its phase
-                // has elapsed and disappears when it exits the viewport.
-                for (int i = 0; i < kStarCount; ++i)
-                {
-                    const ShootingStar& st = s_stars[i];
-                    const float t = elapsed - st.phase;
-                    if (t <= 0.0f)
-                        continue;
-
-                    // Position in normalized [0,1] space, then mapped to pixels.
-                    const float nx = st.x + st.dx * t;
-                    const float ny = st.y + st.dy * t;
-
-                    // Skip once fully off-screen (right or bottom edge).
-                    if (nx > 1.3f || ny > 1.1f)
-                        continue;
-
-                    const float px = vMin.x + nx * vW;
-                    const float py = vMin.y + ny * vH;
-
-                    // Trail end (behind the head).
-                    const float tx = px - st.dx * st.length * vW;
-                    const float ty = py - st.dy * st.length * vW;
-
-                    // Per-star brightness modulated by global alpha.
-                    const int headA = static_cast<int>(255.0f * alpha * st.brightness);
-                    const int tailA = 0;
-
-                    // Thin white gradient line — head bright, tail transparent.
-                    dl->AddLine(ImVec2(tx, ty), ImVec2(px, py), IM_COL32(220, 230, 255, tailA));
-                    // Split into two segments so we get a gradient effect with
-                    // only the primitives ImDrawList exposes cheaply.
-                    const float mx = (tx + px) * 0.5f;
-                    const float my = (ty + py) * 0.5f;
-                    dl->AddLine(ImVec2(tx, ty), ImVec2(mx, my),
-                                IM_COL32(200, 215, 255, static_cast<int>(headA * 0.3f)));
-                    dl->AddLine(ImVec2(mx, my), ImVec2(px, py), IM_COL32(220, 235, 255, headA));
-
-                    // Bright head dot.
-                    dl->AddCircleFilled(ImVec2(px, py), 1.5f, IM_COL32(240, 248, 255, headA));
-                }
-
-                // ── Title text ────────────────────────────────────────────────
-                const char* text = "Welcome to Orion";
-                ImFont* font = ImGui::GetFont();
-                float fontSize = 28.0f * dpi_scale;
-                ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text);
-
-                if (textSize.x > vW - 40.0f && textSize.x > 0.0f)
-                {
-                    fontSize *= (std::max)(0.1f, (vW - 40.0f) / textSize.x);
-                    textSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text);
-                }
-
-                // Slight upward drift on entry (settles at center).
-                const float drift = (1.0f - tIn) * 14.0f * dpi_scale;
-                const ImVec2 pos(vMin.x + (vW - textSize.x) * 0.5f, vMin.y + (vH - textSize.y) * 0.5f - drift);
-
-                // Soft shadow for readability over the stars.
-                dl->AddText(font, fontSize, ImVec2(pos.x + 2.0f, pos.y + 2.0f),
-                            IM_COL32(0, 0, 0, static_cast<int>(180.0f * alpha)), text);
-
-                dl->AddText(font, fontSize, pos, IM_COL32(240, 245, 255, static_cast<int>(255.0f * alpha)), text);
-
-                dl->PopClipRect();
-            }
-        }
-    }
-    // ─────────────────────────────────────────────────────────────────────────
-
-    // Fetched before Render(): after it the frame counter has moved on and asking
-    // ImGui for a per-frame draw list would reset it. The welcome splash lives on
-    // this list and has its own fade, so the panel fade below must skip it (the
-    // panel alpha is 0 while the menu is closed and would hide the splash).
-    const ImDrawList* splash_list = ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
 
     ImGui::Render();
 
@@ -1659,15 +1342,15 @@ HRESULT WINAPI module::core::graphics::c_graphics::hk_present(IDXGISwapChain* sw
         {
             ImDrawList* list = draw_data->CmdLists[list_index];
             // Notifications stay visible even while the main UI panel is
-            // hidden/faded out; so does the welcome splash (own fade).
-            if (list == splash_list || ImGui::IsNotificationDrawList(list))
+            // hidden/faded out.
+            if (ImGui::IsNotificationDrawList(list))
                 continue;
-            // Only the main panel (##orion_root) fades with ui_alpha. Everything
+            // Only the main panel (##haze_root) fades with ui_alpha. Everything
             // else — background/foreground drawing lists, notifications, popups,
             // floating properties/script windows and Lua ImGui windows — stays
             // at full opacity while the main panel is hidden.
             const char* owner = list->_OwnerName ? list->_OwnerName : "";
-            if (std::strcmp(owner, "##orion_root") != 0)
+            if (std::strcmp(owner, "##haze_root") != 0)
                 continue;
             for (int v = 0; v < list->VtxBuffer.Size; ++v)
             {
@@ -1741,16 +1424,6 @@ __forceinline bool tool_only_input_mode()
 __forceinline bool is_mouse_vk(int vk)
 {
     return vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON || vk == VK_XBUTTON1 || vk == VK_XBUTTON2;
-}
-
-// Ctrl/Shift/Alt must always report their real state: the ImGui backend reads
-// them through these same exports to build io.KeyCtrl/KeyShift/KeyAlt, and a
-// filtered answer wipes every Ctrl+A/C/V shortcut in the editor. The game still
-// gets nothing else while the panel is open.
-__forceinline bool is_modifier_vk(int vk)
-{
-    return vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_SHIFT || vk == VK_LSHIFT ||
-           vk == VK_RSHIFT || vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU;
 }
 
 __forceinline bool imgui_mouse_hovered()
@@ -1869,7 +1542,7 @@ UINT WINAPI hk_get_raw_input_buffer(PRAWINPUT data, PUINT size, UINT header_size
 
 SHORT WINAPI hk_get_async_key_state(int vk)
 {
-    if (!caller_is_overlay() && !is_modifier_vk(vk))
+    if (!caller_is_overlay())
     {
         if (ui_shown())
             return 0;
@@ -1881,7 +1554,7 @@ SHORT WINAPI hk_get_async_key_state(int vk)
 
 SHORT WINAPI hk_get_key_state(int vk)
 {
-    if (!caller_is_overlay() && !is_modifier_vk(vk))
+    if (!caller_is_overlay())
     {
         if (ui_shown())
             return 0;
@@ -1951,29 +1624,13 @@ void install_raw_input_hooks()
                    []()
                    {
                        // Module.dll is manually mapped, so GetModuleHandleExW does not see it.
-                       // Resolve the allocation base and read SizeOfImage from the mapped PE
-                       // headers: a single VirtualQuery RegionSize only covers one section,
-                       // which made ImGui backend calls (different section) look like Roblox
-                       // and returned GetKeyState=0, breaking Ctrl+A/C/V in the editor.
+                       // VirtualQuery around one of our own functions gives the mapped region
+                       // that holds our code (including the statically linked ImGui backend).
                        MEMORY_BASIC_INFORMATION mbi{};
                        if (VirtualQuery(reinterpret_cast<LPCVOID>(&caller_is_overlay), &mbi, sizeof(mbi)))
                        {
                            g_self_base = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
                            g_self_end = g_self_base + mbi.RegionSize;
-                           __try
-                           {
-                               const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(g_self_base);
-                               if (dos->e_magic == IMAGE_DOS_SIGNATURE)
-                               {
-                                   const auto* nt =
-                                       reinterpret_cast<const IMAGE_NT_HEADERS*>(g_self_base + dos->e_lfanew);
-                                   if (nt->Signature == IMAGE_NT_SIGNATURE && nt->OptionalHeader.SizeOfImage > 0)
-                                       g_self_end = g_self_base + nt->OptionalHeader.SizeOfImage;
-                               }
-                           }
-                           __except (EXCEPTION_EXECUTE_HANDLER)
-                           {
-                           }
                        }
 
                        HMODULE user32 = GetModuleHandleW(L"user32.dll");
@@ -2043,7 +1700,7 @@ void set_overlay_cursor(bool enabled)
     }
 }
 
-void release_held_game_inputs(HWND hwnd, WNDPROC org_proc, bool flush_focus = true)
+void release_held_game_inputs(HWND hwnd, WNDPROC org_proc)
 {
     if (!org_proc)
         return;
@@ -2069,10 +1726,7 @@ void release_held_game_inputs(HWND hwnd, WNDPROC org_proc, bool flush_focus = tr
         CallWindowProc(org_proc, hwnd, WM_MBUTTONUP, 0, 0);
 
     // Flush Roblox's internal UserInputService / RawInput held-key state immediately.
-    // When the panel is opening, the per-frame capture handling in the Present hook sends the same
-    // WM_KILLFOCUS one frame later; sending it here too made Roblox process the focus loss twice.
-    if (flush_focus)
-        CallWindowProc(org_proc, hwnd, WM_KILLFOCUS, 0, 0);
+    CallWindowProc(org_proc, hwnd, WM_KILLFOCUS, 0, 0);
 }
 
 void toggle_ui_now(HWND hwnd, WNDPROC org_proc)
@@ -2080,12 +1734,10 @@ void toggle_ui_now(HWND hwnd, WNDPROC org_proc)
     if (!FeatureGates::InternalUI() || module::core::graphics::ui::IsExternalUIMode())
         return;
     const bool now_open = toggle_ui_shown();
-    // Closing with a persistent overlay still up: the capture handling below won't flush the held
-    // keys, so do it here. Opening, or closing with nothing left, is covered by that handling, which
-    // sends WM_KILLFOCUS/WM_SETFOCUS exactly once when the capture state changes.
-    const bool persistent = module::core::graphics::ui::c_ui::has_persistent_overlay();
-    if (now_open || persistent)
-        release_held_game_inputs(hwnd, org_proc, !now_open && persistent);
+    if (now_open || module::core::graphics::ui::c_ui::has_persistent_overlay())
+        release_held_game_inputs(hwnd, org_proc);
+    if (!now_open && org_proc)
+        CallWindowProc(org_proc, hwnd, WM_SETFOCUS, 0, 0);
 }
 } // namespace
 
@@ -2108,15 +1760,16 @@ void module::core::graphics::c_graphics::set_ui_visible(bool visible)
             return;
         set_ui_shown(true);
         if (game || module::core::graphics::ui::c_ui::has_persistent_overlay())
-            release_held_game_inputs(game, org, false); // focus loss is sent once by the Present hook
+            release_held_game_inputs(game, org);
         if (game)
             SetForegroundWindow(game);
         return;
     }
     if (!ui_shown())
         return;
-    // WM_SETFOCUS is sent once by the Present hook when the capture state changes.
     set_ui_shown(false);
+    if (game && org)
+        CallWindowProc(org, game, WM_SETFOCUS, 0, 0);
 }
 
 LRESULT CALLBACK module::core::graphics::c_graphics::hk_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
@@ -2153,7 +1806,8 @@ LRESULT CALLBACK module::core::graphics::c_graphics::hk_wndproc(HWND hwnd, UINT 
     }
 
     const bool persistent_mode = module::core::graphics::ui::c_ui::has_persistent_overlay();
-    const bool ui_open = ui_shown();
+    const bool ui_open =
+        FeatureGates::InternalUI() && !module::core::graphics::ui::IsExternalUIMode() && ui_shown();
     if ((ui_open || persistent_mode) && ImGui::GetCurrentContext())
     {
         ImGui_ImplWin32_WndProcHandler(hwnd, msg, wparam, lparam);

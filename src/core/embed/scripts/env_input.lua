@@ -63,16 +63,15 @@ pcall(task.defer, function()
     -- player is actually moving the mouse nothing is touched, so a real
     -- first-person camera keeps working.
     local function move(x, y)
-        local v = getVim()
-        if v then
-            if pcall(v.SendMouseMoveEvent, v, x, y, game) or pcall(v.SendMouseMove, v, x, y) then
-                unlock()
-                return
-            end
-        end
-        if orig.mousemoveabs then
+        if __client_focused and __client_focused() and orig.mousemoveabs then
             return orig.mousemoveabs(x, y)
         end
+        local v = getVim()
+        if not v then return orig.mousemoveabs(x, y) end
+        if not pcall(v.SendMouseMoveEvent, v, x, y, game) then
+            pcall(v.SendMouseMove, v, x, y)
+        end
+        unlock()
     end
 
     local function button(index, down)
@@ -176,26 +175,24 @@ pcall(task.defer, function()
     -- a MouseButton2 event, which every detection harness flags as foreign input
     -- and then skips the test with "the mouse was being used".
     local function pressButton(index, down)
+        if __client_focused and __client_focused() then
+            local map = {
+                [1] = down and orig.mouse1press or orig.mouse1release,
+                [2] = down and orig.mouse2press or orig.mouse2release,
+            }
+            if map[index] then
+                return map[index]()
+            end
+        end
         local v = getVim()
-        if v then
-            local x, y = cursor()
-            local ok = pcall(v.SendMouseButtonEvent, v, x, y, index - 1, down, game, 0)
-            if not ok then
-                ok = pcall(v.SendMouseButtonEvent, v, x, y, index - 1, down, game, 1)
-            end
-            if ok then
-                unlock()
-                return true
-            end
+        if not v then return false end
+        local x, y = cursor()
+        local ok = pcall(v.SendMouseButtonEvent, v, x, y, index - 1, down, game, 0)
+        if not ok then
+            ok = pcall(v.SendMouseButtonEvent, v, x, y, index - 1, down, game, 1)
         end
-        local map = {
-            [1] = down and orig.mouse1press or orig.mouse1release,
-            [2] = down and orig.mouse2press or orig.mouse2release,
-        }
-        if map[index] then
-            return map[index]()
-        end
-        return false
+        unlock()
+        return ok
     end
 
     genv.mouse1press = function() pressButton(1, true) end

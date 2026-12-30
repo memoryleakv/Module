@@ -1314,6 +1314,28 @@ int L_SetRenderProperty(lua_State* L)
     return 0;
 }
 
+int L_GetDrawings(lua_State* L)
+{
+    lua_newtable(L);
+    std::vector<ObjectRef> snapshot;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_mutex);
+        snapshot.reserve(g_objects.size());
+        for (const auto& obj : g_objects)
+        {
+            if (obj && !obj->destroyed)
+                snapshot.push_back(obj);
+        }
+    }
+    int idx = 0;
+    for (const auto& obj : snapshot)
+    {
+        PushDrawingObject(L, obj);
+        lua_rawseti(L, -2, ++idx);
+    }
+    return 1;
+}
+
 int L_ShaderCreate(lua_State* L)
 {
     ObjectRef ref = ResolveObject(L, 1);
@@ -1576,10 +1598,7 @@ void RenderAll(ImDrawList* dl)
     for (Object* o : ordered)
         if (streamproofAll || o->streamproof)
             streamproofObjects.push_back(o);
-    if (!streamproofObjects.empty())
-        RenderStreamproofOverlay(streamproofObjects, static_cast<int>(display.x), static_cast<int>(display.y), s);
-    else
-        HideStreamproofOverlay();
+    RenderStreamproofOverlay(streamproofObjects, static_cast<int>(display.x), static_cast<int>(display.y), s);
 
     for (Object* o : ordered)
     {
@@ -1851,7 +1870,8 @@ void register_lib(lua_State* L)
 {
     funcnameinc = 0;
 
-    ClearAll();
+    if (!Shared::ExploitThread || L == Shared::ExploitThread)
+        ClearAll();
     EnsureMetatable(L);
 
     lua_newtable(L);
@@ -1877,6 +1897,7 @@ void register_lib(lua_State* L)
     lua_setfield(L, -3, ("Fonts"));
     lua_setfield(L, -2, ("Font"));
 
+    Environment->make_table_function(L, ("clear"), L_ClearCache, funcnameinc++);
     lua_setglobal(L, ("Drawing"));
 
     RegisterDrawFontGlobal(L);
@@ -1892,6 +1913,10 @@ void register_lib(lua_State* L)
     Environment->make_global(L, ("set_render_property"), L_SetRenderProperty, funcnameinc++);
     Environment->make_global(L, ("createrenderobj"), L_New, funcnameinc++);
     Environment->make_global(L, ("createrenderobject"), L_New, funcnameinc++);
+    Environment->make_global(L, ("getdrawings"), L_GetDrawings, funcnameinc++);
+    Environment->make_global(L, ("get_drawings"), L_GetDrawings, funcnameinc++);
+    Environment->make_global(L, ("getrenderobjects"), L_GetDrawings, funcnameinc++);
+    Environment->make_global(L, ("get_render_objects"), L_GetDrawings, funcnameinc++);
 
     lua_newtable(L);
     lua_pushcfunction(L, L_StreamproofEnable, ("enable"));

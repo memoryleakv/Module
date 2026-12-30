@@ -7,7 +7,6 @@
 #include "core/diagnostics/log.hpp"
 #include "core/execution/execution.hpp"
 #include "core/globals.hpp"
-#include "core/roblox/offsets/update.hpp"
 #include "core/scheduler/scheduler.hpp"
 #include "utils/utils.hpp"
 
@@ -21,7 +20,6 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <mutex>
 #include <random>
 
 namespace Oth
@@ -37,7 +35,18 @@ int funcnameinc = 0;
 std::unordered_map<Closure*, HookRecord> HookRecords;
 std::shared_mutex HookRecordsMutex;
 std::atomic<int> HookedCClosureCount{0};
+std::atomic<size_t> HookRecordsCount{0};
+std::atomic<size_t> HiddenClosuresCount{0};
 std::atomic<uint64_t> HookRecordsVersion{0};
+static std::unordered_set<global_State*> ActorHookedGlobals;
+
+bool HasActorHookedGlobal(global_State* g)
+{
+    if (!g)
+        return false;
+    std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);
+    return ActorHookedGlobals.contains(g);
+}
 
 static void SyncHookedCClosureCountLocked()
 {
@@ -48,6 +57,7 @@ static void SyncHookedCClosureCountLocked()
             ++count;
     }
     HookedCClosureCount.store(count, std::memory_order_release);
+    HookRecordsCount.store(HookRecords.size(), std::memory_order_release);
     HookRecordsVersion.fetch_add(1, std::memory_order_acq_rel);
 }
 std::unordered_map<Proto*, int> HookProtoRecords;
@@ -71,24 +81,19 @@ int InvokeOriginalRef = LUA_NOREF;
 bool InvokeHookInstalled = false;
 std::unordered_set<Closure*> HardenedErrorFrames;
 std::unordered_set<Closure*> ProtectedClosures;
+static std::mutex g_patchedGlobalsMutex;
+static std::unordered_set<global_State*> s_patchedDebugInfoGlobals;
+static std::unordered_set<global_State*> s_patchedDebugTracebackGlobals;
 
 std::string MakeHookGuid()
 {
-    static std::mutex rngMutex;
-    static std::mt19937_64 rng(
-        []()
-        {
-            std::random_device rd;
-            return (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
-        }());
+    static std::mt19937_64 rng(std::chrono::steady_clock::now().time_since_epoch().count() ^
+                               reinterpret_cast<uintptr_t>(&rng));
     unsigned char bytes[16];
+    for (int i = 0; i < 16; i += 8)
     {
-        std::lock_guard<std::mutex> lock(rngMutex);
-        for (int i = 0; i < 16; i += 8)
-        {
-            const uint64_t chunk = rng();
-            std::memcpy(bytes + i, &chunk, sizeof(chunk));
-        }
+        const uint64_t chunk = rng();
+        std::memcpy(bytes + i, &chunk, sizeof(chunk));
     }
     bytes[6] = static_cast<unsigned char>((bytes[6] & 0x0F) | 0x40);
     bytes[8] = static_cast<unsigned char>((bytes[8] & 0x3F) | 0x80);
@@ -136,8 +141,9 @@ bool LayerHasHandle(lua_State* L, const HookLayer& layer, int handleIndex)
 // the exact closure for as long as it stays marked hidden; UnhideClosure
 // releases it.
 inline std::unordered_map<Closure*, int> HiddenClosureRefs;
+inline std::shared_mutex HiddenClosuresMutex;
 
-void ResetLibraryState()
+void ResetLibraryState(bool releaseLuaRefs)
 {
     // Registry refs can be shared between records (clone_closure copies
     // NewCClosureRefs::FunctionRef and HookRecord snapshots share layer refs),
@@ -165,6 +171,7 @@ void ResetLibraryState()
             }
         }
         HookRecords.clear();
+        ActorHookedGlobals.clear();
         HookedCClosureCount.store(0, std::memory_order_release);
         HookRecordsVersion.fetch_add(1, std::memory_order_acq_rel);
     }
@@ -189,8 +196,8 @@ void ResetLibraryState()
         for (const auto& entry : NewCClosureRefs)
             collectRef(entry.second.FunctionRef);
         NewCClosureRefs.clear();
+        WrappedClosures.clear();
     }
-    WrappedClosures.clear();
     PendingRestoreCont.clear();
     {
         std::lock_guard<std::mutex> lk(NamecallFramesMutex);
@@ -205,6 +212,7 @@ void ResetLibraryState()
         NamecallFrames.clear();
         ActiveNamecallFrameCount.store(0, std::memory_order_release);
     }
+    ClearSecureCallStates();
     for (const auto& entry : SignalRecords)
     {
         collectRef(entry.second.SignalRef);
@@ -222,19 +230,31 @@ void ResetLibraryState()
     OrigDebugInfoFn = nullptr;
     OrigDebugTracebackFn = nullptr;
     OrigErrorFn = nullptr;
-    HiddenClosures.clear();
-    HiddenLevels.clear();
-    for (const auto& entry : HiddenClosureRefs)
-        collectRef(entry.second);
-    HiddenClosureRefs.clear();
+    {
+        std::unique_lock<std::shared_mutex> lk(HiddenClosuresMutex);
+        HiddenClosures.clear();
+        HiddenClosuresCount.store(0, std::memory_order_release);
+        HiddenLevels.clear();
+        for (const auto& entry : HiddenClosureRefs)
+            collectRef(entry.second);
+        HiddenClosureRefs.clear();
+    }
     HardenedErrorFrames.clear();
     ProtectedClosures.clear();
-
-    lua_State* L = Shared::ExploitThread ? Shared::ExploitThread : Shared::RobloxState;
-    if (L)
     {
-        for (int ref : registryRefs)
-            lua_unref(L, ref);
+        std::lock_guard<std::mutex> lk(g_patchedGlobalsMutex);
+        s_patchedDebugInfoGlobals.clear();
+        s_patchedDebugTracebackGlobals.clear();
+    }
+
+    if (releaseLuaRefs)
+    {
+        lua_State* L = Shared::ExploitThread ? Shared::ExploitThread : Shared::RobloxState;
+        if (L)
+        {
+            for (int ref : registryRefs)
+                lua_unref(L, ref);
+        }
     }
 }
 
@@ -242,14 +262,27 @@ void HideClosure(lua_State* L, Closure* cl)
 {
     if (!cl)
         return;
-    if (!HiddenClosures.insert(cl).second)
-        return; // already hidden, anchor already held
+    {
+        std::unique_lock<std::shared_mutex> lk(HiddenClosuresMutex);
+        if (!HiddenClosures.insert(cl).second)
+            return; // already hidden, anchor already held
+        HiddenClosuresCount.store(HiddenClosures.size(), std::memory_order_release);
+    }
 
-    luaC_threadbarrier(L);
-    setclvalue(L, L->top, cl);
-    incr_top(L);
-    HiddenClosureRefs[cl] = lua_ref(L, -1);
-    lua_pop(L, 1);
+    int ref = LUA_NOREF;
+    if (L)
+    {
+        luaC_threadbarrier(L);
+        setclvalue(L, L->top, cl);
+        incr_top(L);
+        ref = lua_ref(L, -1);
+        lua_pop(L, 1);
+    }
+    if (ref > LUA_REFNIL)
+    {
+        std::unique_lock<std::shared_mutex> lk(HiddenClosuresMutex);
+        HiddenClosureRefs[cl] = ref;
+    }
     // Keep the closure's environment untouched: a hidden function still has
     // to run with its arguments and return values intact (setstackhidden docs).
     // Only its stack frames are hidden, via HiddenClosures / frame filters.
@@ -264,16 +297,21 @@ void UnhideClosure(lua_State* L, Closure* cl)
 {
     if (!cl)
         return;
-    if (HiddenClosures.erase(cl) == 0)
-        return;
-
-    auto ref = HiddenClosureRefs.find(cl);
-    if (ref != HiddenClosureRefs.end())
+    int ref = LUA_NOREF;
     {
-        if (L)
-            lua_unref(L, ref->second);
-        HiddenClosureRefs.erase(ref);
+        std::unique_lock<std::shared_mutex> lk(HiddenClosuresMutex);
+        if (HiddenClosures.erase(cl) == 0)
+            return;
+        HiddenClosuresCount.store(HiddenClosures.size(), std::memory_order_release);
+        auto it = HiddenClosureRefs.find(cl);
+        if (it != HiddenClosureRefs.end())
+        {
+            ref = it->second;
+            HiddenClosureRefs.erase(it);
+        }
     }
+    if (L && ref > LUA_REFNIL)
+        lua_unref(L, ref);
 }
 
 // lua_FrameHiddenFn implementation installed into the VM.
@@ -293,7 +331,15 @@ int FrameHiddenFilter(lua_State* L, int level)
     if (!func || !ttisfunction(func))
         return 0;
 
-    return HiddenClosures.contains(clvalue(func)) ? 1 : 0;
+    Closure* cl = clvalue(func);
+    if (!cl->isC && cl->l.p && cl->l.p->source && std::strcmp(getstr(cl->l.p->source), ("=perf_wrap")) == 0)
+        return 1;
+
+    if (HiddenClosuresCount.load(std::memory_order_acquire) == 0)
+        return 0;
+
+    std::shared_lock<std::shared_mutex> lk(HiddenClosuresMutex);
+    return HiddenClosures.contains(cl) ? 1 : 0;
 }
 
 static inline bool cl_isC(Closure* c)
@@ -435,7 +481,7 @@ bool RestoreNamecallAtom(lua_State* L)
         // the inner call's atom on L; do not overwrite it with the outer one.
         const int depth = int(L->ci - L->base_ci);
         const auto& top = frames.back();
-        if (top.Depth < depth && L->ci && L->ci->func && ttisfunction(L->ci->func) &&
+        if (top.Depth < depth && L->namecall && L->ci && L->ci->func && ttisfunction(L->ci->func) &&
             clvalue(L->ci->func) == top.Target)
             return false;
     }
@@ -579,12 +625,6 @@ static void ThrowFormattedDispatcherError(lua_State* L, int callerWhereLevel = 1
             lua_concat(L, 2);
         }
     }
-    // Raise with the client's own throw so its protected calls catch it.
-    if (Roblox::LuaD_Throw)
-    {
-        Roblox::LuaD_Throw(L, LUA_ERRRUN);
-        return;
-    }
     lua_error(L);
 }
 
@@ -678,45 +718,12 @@ struct BuiltinPcallDepthGuard
 };
 
 static inline int call_referenced_function(lua_State* L, int ref, bool allowBuiltinPcall = true,
-                                           int callerWhereLevel = 1, bool transparent = false)
+                                           int callerWhereLevel = 1)
 {
-    Closure* pcallCl = (allowBuiltinPcall && t_inBuiltinPcall == 0 && L->global) ? L->global->builtinPcall : nullptr;
-    if (pcallCl)
-    {
-        std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);
-        auto rec = HookRecords.find(pcallCl);
-        if (rec != HookRecords.end() && rec->second.OriginalClosure)
-            pcallCl = rec->second.OriginalClosure;
-    }
-
-    // A newcclosure wrapper must behave like the native C closure it replaces
-    // when called at extreme C-call depths: it must not consume extra C->Lua
-    // call depth. Only close to LUAI_MAXCCALLS (deep coroutine.wrap nesting)
-    // temporarily lower the counters, so ordinary calls keep the exact engine
-    // C-call accounting they always had (some Roblox engine code depends on it).
-    const unsigned short savedNCcalls = L->nCcalls;
-    const unsigned short savedBaseCcalls = L->baseCcalls;
-    int depthDrop = 0;
-    if (transparent && savedNCcalls >= static_cast<unsigned short>(LUAI_MAXCCALLS - 16))
-    {
-        depthDrop = pcallCl ? 2 : 1;
-        // The VM lets a freshly resumed coroutine sit right at LUAI_MAXCCALLS
-        // before any C->Lua transition happens (native C callbacks run fine at
-        // that depth). Leave one slot for the wrapper's own transition(s).
-        if (savedNCcalls >= LUAI_MAXCCALLS)
-            ++depthDrop;
-    }
-    int adjustedNCcalls = int(savedNCcalls) - depthDrop;
-    int adjustedBaseCcalls = int(savedBaseCcalls) - depthDrop;
-    if (adjustedNCcalls < 0)
-        adjustedNCcalls = 0;
-    if (adjustedBaseCcalls < 0)
-        adjustedBaseCcalls = 0;
-
     // If the next C->Lua transition would reach LUAI_MAXCCALLS, raise from the
     // dispatcher with the caller's source:line so Luau stack walkers do not lose
     // the invoking frame (pusherror omits location when L->ci is a C frame).
-    if (adjustedNCcalls + 1 >= LUAI_MAXCCALLS)
+    if (L->nCcalls >= LUAI_MAXCCALLS - 1)
     {
         EndNamecallFrame(L);
         luaL_where(L, callerWhereLevel);
@@ -735,14 +742,15 @@ static inline int call_referenced_function(lua_State* L, int ref, bool allowBuil
 
     lua_insert(L, 1);
 
-    if (depthDrop > 0)
-    {
-        L->nCcalls = static_cast<unsigned short>(adjustedNCcalls);
-        L->baseCcalls = static_cast<unsigned short>(adjustedBaseCcalls);
-    }
-
+    Closure* pcallCl = (allowBuiltinPcall && t_inBuiltinPcall == 0 && L->global) ? L->global->builtinPcall : nullptr;
     if (pcallCl)
     {
+        {
+            std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);
+            auto rec = HookRecords.find(pcallCl);
+            if (rec != HookRecords.end() && rec->second.OriginalClosure)
+                pcallCl = rec->second.OriginalClosure;
+        }
         luaC_threadbarrier(L);
         setclvalue(L, L->top, pcallCl);
         incr_top(L);
@@ -752,11 +760,6 @@ static inline int call_referenced_function(lua_State* L, int ref, bool allowBuil
         {
             BuiltinPcallDepthGuard depthGuard;
             luaD_callint(L, L->base, LUA_MULTRET, lua_isyieldable(L) != 0);
-        }
-        if (depthDrop > 0)
-        {
-            L->nCcalls = savedNCcalls;
-            L->baseCcalls = savedBaseCcalls;
         }
         if (isyielded(L) || L->status == SCHEDULED_REENTRY || L->status == LUA_YIELD || L->status == LUA_BREAK)
         {
@@ -773,19 +776,7 @@ static inline int call_referenced_function(lua_State* L, int ref, bool allowBuil
     }
 
     luaD_callint(L, L->base, LUA_MULTRET, lua_isyieldable(L) != 0);
-    if (depthDrop > 0)
-    {
-        L->nCcalls = savedNCcalls;
-        L->baseCcalls = savedBaseCcalls;
-    }
     return finish_yieldable_call(L);
-}
-
-static inline TString* clone_tstring(lua_State* L, TString* source)
-{
-    if (!source || !L)
-        return nullptr;
-    return luaS_newlstr(L, source->data, source->len);
 }
 
 Closure* clone_closure(lua_State* L, Closure* source)
@@ -799,17 +790,10 @@ Closure* clone_closure(lua_State* L, Closure* source)
         clone->preload = source->preload;
         clone->c.f = source->c.f;
         clone->c.cont = static_cast<lua_Continuation>(source->c.cont);
-        clone->c.debugname = clone_tstring(L, source->c.debugname);
-        if (clone->c.debugname)
-            luaC_objbarrier(L, clone, clone->c.debugname);
+        clone->c.debugname = source->c.debugname;
 
         for (int i = 0; i < source->nupvalues; ++i)
-        {
             setobj2n(L, &clone->c.upvals[i], &source->c.upvals[i]);
-            luaC_barrier(L, clone, &clone->c.upvals[i]);
-        }
-        if (clone->env)
-            luaC_objbarrier(L, clone, clone->env);
 
         {
             std::unique_lock<std::shared_mutex> lk(NewCClosureMutex);
@@ -827,23 +811,25 @@ Closure* clone_closure(lua_State* L, Closure* source)
         clone->preload = source->preload;
 
         for (int i = 0; i < source->nupvalues; ++i)
-        {
             setobj2n(L, &clone->l.uprefs[i], &source->l.uprefs[i]);
-            luaC_barrier(L, clone, &clone->l.uprefs[i]);
-        }
-        if (clone->l.p)
-            luaC_objbarrier(L, clone, clone->l.p);
-        if (clone->env)
-            luaC_objbarrier(L, clone, clone->env);
     }
 
-    auto active = HookRecords.find(source);
-    if (active != HookRecords.end() && active->second.HookRef != LUA_NOREF)
+    HookRecord snapshot;
+    bool hasActiveHook = false;
+    {
+        std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);
+        auto active = HookRecords.find(source);
+        if (active != HookRecords.end() && active->second.HookRef != LUA_NOREF)
+        {
+            snapshot = active->second;
+            hasActiveHook = true;
+        }
+    }
+    if (hasActiveHook)
     {
         // A cloned dispatcher must own a snapshot of its bindings. Its
         // closure pointer differs from the source, and the source can
         // be rehooked or restored independently after cloning.
-        HookRecord snapshot = active->second;
         push_closure(L, clone);
         snapshot.TargetRef = lua_ref(L, -1);
         auto retain = [&](int reference)
@@ -886,7 +872,7 @@ static void copy_closure_body(lua_State* L, Closure* target, Closure* source)
     {
         target->c.f = source->c.f;
         target->c.cont = static_cast<lua_Continuation>(source->c.cont);
-        target->c.debugname = clone_tstring(L, source->c.debugname);
+        target->c.debugname = source->c.debugname;
         if (target->c.debugname)
             luaC_objbarrier(L, target, target->c.debugname);
 
@@ -917,13 +903,12 @@ static inline int call_hook_body(lua_State* L, int reference)
     {
         std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);
         auto record = HookRecords.find(current);
-        namecall = record != HookRecords.end() && record->second.OriginalClosure &&
-                   record->second.OriginalClosure->isC &&
+        namecall = record != HookRecords.end() && record->second.OriginalClosure && record->second.OriginalClosure->isC &&
                    IsInstanceNamecallFunction(record->second.OriginalClosure->c.f);
     }
     if (namecall)
         BeginNamecallFrame(L, current);
-    const int result = call_referenced_function(L, reference, true, 1, true);
+    const int result = call_referenced_function(L, reference);
     if (namecall && result != C_CALL_YIELD)
         EndNamecallFrame(L);
     return result;
@@ -1041,7 +1026,7 @@ inline int HookCDispatcher(lua_State* L)
 
     if (isNamecall)
         BeginNamecallFrame(L, current);
-    const int result = call_referenced_function(L, hookRef, true, 1, true);
+    const int result = call_referenced_function(L, hookRef);
     if (isNamecall && result != C_CALL_YIELD)
         EndNamecallFrame(L);
     return result;
@@ -1156,9 +1141,8 @@ static Proto* make_hook_dispatcher_proto(lua_State* L, Proto* nameSource)
 
     if (nameSource && nameSource->debugname)
     {
-        proto->debugname = clone_tstring(L, nameSource->debugname);
-        if (proto->debugname)
-            luaC_objbarrier(L, proto, proto->debugname);
+        proto->debugname = static_cast<TString*>(nameSource->debugname);
+        luaC_objbarrier(L, proto, proto->debugname);
     }
 
     // loader closure stays on the stack so 'proto' is reachable;
@@ -1292,6 +1276,22 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
 {
     std::lock_guard<std::recursive_mutex> writeLk(g_hookWriteMutex);
     Closure* target = to_closure(L, targetIndex);
+    if (lua_istable(L, hookIndex) && luaL_getmetafield(L, hookIndex, "__call"))
+    {
+        lua_pop(L, 1);
+        lua_pushvalue(L, hookIndex);
+        lua_pushcclosure(
+            L,
+            [](lua_State* S) -> int
+            {
+                lua_pushvalue(S, lua_upvalueindex(1));
+                lua_insert(S, 1);
+                lua_call(S, lua_gettop(S) - 1, LUA_MULTRET);
+                return lua_gettop(S);
+            },
+            "hook_callable_table", 1);
+        lua_replace(L, hookIndex);
+    }
     Closure* hook = to_closure(L, hookIndex);
     if (ProtectedClosures.contains(target))
         luaL_error(L, ("hookfunction: target is protected"));
@@ -1330,6 +1330,8 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
     {
         std::unique_lock<std::shared_mutex> lk(HookRecordsMutex);
         recordPtr = &HookRecords[target];
+        if (L && L->global && Shared::RobloxState && L->global != Shared::RobloxState->global)
+            ActorHookedGlobals.insert(L->global);
         SyncHookedCClosureCountLocked();
     }
     HookRecord& record = *recordPtr;
@@ -1544,7 +1546,7 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
             target->nupvalues = 0;
             target->env = record.OriginalClosure->env;
             target->c.cont = static_cast<lua_Continuation>(hook->c.cont);
-            target->c.debugname = clone_tstring(L, record.OriginalClosure->c.debugname);
+            target->c.debugname = record.OriginalClosure->c.debugname;
             if (target->env)
                 luaC_objbarrier(L, target, target->env);
             if (target->c.debugname)
@@ -1552,8 +1554,7 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
             {
                 std::unique_lock<std::shared_mutex> ncLk(NewCClosureMutex);
                 NewCClosureRefs[target] = {wrappedHookFnRef, false, true};
-                if (!record.PreserveFrameIdentity)
-                    WrappedClosures.insert(target);
+                WrappedClosures.insert(target);
             }
             target->c.f = NewCClosureDispatcher;
         }
@@ -1561,7 +1562,7 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
         {
             copy_closure_body(L, target, hook);
             target->env = record.OriginalClosure->env;
-            target->c.debugname = clone_tstring(L, record.OriginalClosure->c.debugname);
+            target->c.debugname = record.OriginalClosure->c.debugname;
             if (target->env)
                 luaC_objbarrier(L, target, target->env);
             if (target->c.debugname)
@@ -1597,7 +1598,6 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
         lua_pop(L, 1); // loader closure
     }
 
-    if (!record.PreserveFrameIdentity)
     {
         std::unique_lock<std::shared_mutex> lk(Shared::ExecutorClosuresMutex);
         Shared::ExecutorClosures.insert(target);
@@ -1625,7 +1625,6 @@ int hookfunction(lua_State* L)
 }
 int restorefunction(lua_State* L)
 {
-    std::lock_guard<std::recursive_mutex> writeLk(g_hookWriteMutex);
     const int argCount = lua_gettop(L);
     HookRecord* record = nullptr;
     HookLayer* layer = nullptr;
@@ -1884,6 +1883,7 @@ int isnewcclosure(lua_State* L)
 
     luaL_checktype(L, 1, LUA_TFUNCTION);
     Closure* closure = clvalue(index2addr(L, 1));
+    std::shared_lock<std::shared_mutex> lk(NewCClosureMutex);
     lua_pushboolean(L, WrappedClosures.count(closure) > 0);
     return 1;
 }
@@ -1918,18 +1918,14 @@ int isfunctionhooked(lua_State* L)
 {
     luaL_checktype(L, 1, LUA_TFUNCTION);
     Closure* closure = clvalue(index2addr(L, 1));
+    if (HookRecordsCount.load(std::memory_order_acquire) == 0)
+    {
+        lua_pushboolean(L, false);
+        return 1;
+    }
     std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);
     auto it = HookRecords.find(closure);
     lua_pushboolean(L, it != HookRecords.end() && it->second.OriginalRef != LUA_NOREF);
-    return 1;
-}
-
-int isfunctionprotected(lua_State* L)
-{
-    luaL_checktype(L, 1, LUA_TFUNCTION);
-    Closure* closure = clvalue(index2addr(L, 1));
-    std::lock_guard<std::recursive_mutex> lk(g_hookWriteMutex);
-    lua_pushboolean(L, ProtectedClosures.contains(closure));
     return 1;
 }
 
@@ -1944,8 +1940,7 @@ inline int FinishLoadstring(lua_State* L, const std::string& Bytecode, const cha
     }
 
     Closure* cls = clvalue(luaA_toobject(L, -1));
-    if (cls && !cls->isC && cls->l.p)
-        task_scheduler::SetProtoCapabilities(cls->l.p, &MaxCapabilities);
+    task_scheduler::SetProtoCapabilities(cls->l.p, &MaxCapabilities);
 
     LOG_TRACE("Loadstring", "Loaded %zu byte bytecode", Bytecode.size());
     return 1;
@@ -2077,14 +2072,13 @@ int loadstring(lua_State* L)
 
     if (sourceLen >= 16384 && lua_isyieldable(L))
     {
-        return Yielding::YieldExecution(
-            L,
-            [Source = std::move(Source), ChunkName = std::move(ChunkName)]() mutable -> std::function<int(lua_State*)>
-            {
-                std::string Bytecode = Execution::CompileScript(Source);
-                return [ChunkName = std::move(ChunkName), Bytecode = std::move(Bytecode)](lua_State* L) -> int
-                { return FinishLoadstring(L, Bytecode, ChunkName.c_str()); };
-            });
+        return Yielding::YieldExecution(L,
+                                        [Source, ChunkName]() mutable -> std::function<int(lua_State*)>
+                                        {
+                                            std::string Bytecode = Execution::CompileScript(Source);
+                                            return [ChunkName, Bytecode](lua_State* L) -> int
+                                            { return FinishLoadstring(L, Bytecode, ChunkName.c_str()); };
+                                        });
     }
 
     std::string Bytecode = Execution::CompileScript(Source);
@@ -2108,11 +2102,20 @@ static inline int frame_is_hidden_ci(lua_State* L1, CallInfo* ci)
     if (!ci || !ci->func || !ttisfunction(ci->func))
         return 0;
     Closure* cl = clvalue(ci->func);
-    if (HiddenClosures.contains(cl))
+    if (HiddenClosuresCount.load(std::memory_order_acquire) > 0)
+    {
+        std::shared_lock<std::shared_mutex> lk(HiddenClosuresMutex);
+        if (HiddenClosures.contains(cl))
+            return 1;
+    }
+    if (!cl->isC && cl->l.p && cl->l.p->source && std::strcmp(getstr(cl->l.p->source), ("=perf_wrap")) == 0)
         return 1;
+    if (HookRecordsCount.load(std::memory_order_acquire) == 0)
+        return 0;
     // If this frame is a hooked target trampoline AND its saved original body
     // is active higher on the same stack, hide the trampoline so callers see
     // the exact original stack depth (no extra frame).
+    std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);
     auto it = HookRecords.find(cl);
     if (it != HookRecords.end() && it->second.OriginalClosure && L1)
     {
@@ -2234,7 +2237,7 @@ static int debug_info_wrapper(lua_State* L)
                 else
                 {
                     const int nargs = lua_gettop(L);
-                    lua_rawgetfield(L, LUA_REGISTRYINDEX, ("__orion_orig_dbg_info"));
+                    lua_rawgetfield(L, LUA_REGISTRYINDEX, ("__haze_orig_dbg_info"));
                     lua_insert(L, 1);
                     lua_call(L, nargs, LUA_MULTRET);
                     results = lua_gettop(L);
@@ -2268,8 +2271,11 @@ static int debug_info_wrapper(lua_State* L)
 
         // a closure hidden by setstackhidden must not resolve at all;
         // answer exactly like db_info does for an out-of-range value
-        if (HiddenClosures.contains(fn))
-            return 0;
+        {
+            std::shared_lock<std::shared_mutex> lk(HiddenClosuresMutex);
+            if (HiddenClosures.contains(fn))
+                return 0;
+        }
 
         // A loadstring wrapper is a C closure around the real chunk; resolve
         // info against the chunk so source/what/name describe the chunk, and
@@ -2281,12 +2287,22 @@ static int debug_info_wrapper(lua_State* L)
             lua_replace(L, fnIdx);
         }
 
-        auto it = HookRecords.find(fn);
-        if (it != HookRecords.end() && it->second.OriginalRef != LUA_NOREF && it->second.OriginalClosure &&
-            fn->isC == it->second.OriginalClosure->isC)
+        int originalRef = LUA_NOREF;
+        Closure* originalClosure = nullptr;
+        if (HookRecordsCount.load(std::memory_order_acquire) > 0)
+        {
+            std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);
+            auto it = HookRecords.find(fn);
+            if (it != HookRecords.end() && it->second.OriginalRef != LUA_NOREF && it->second.OriginalClosure)
+            {
+                originalRef = it->second.OriginalRef;
+                originalClosure = it->second.OriginalClosure;
+            }
+        }
+        if (originalRef != LUA_NOREF && fn->isC == originalClosure->isC)
         {
             frameIdentity = fn;
-            lua_getref(L, it->second.OriginalRef);
+            lua_getref(L, originalRef);
             lua_replace(L, fnIdx);
         }
     }
@@ -2326,13 +2342,14 @@ static int debug_info_wrapper(lua_State* L)
                 if (physicalLevel >= 0 && physicalLevel < L1->ci - L1->base_ci)
                 {
                     CallInfo* frame = L1->ci - physicalLevel;
-                    if (frame->func && ttisfunction(frame->func))
+                    if (frame->func && ttisfunction(frame->func) && HookRecordsCount.load(std::memory_order_acquire) > 0)
                     {
                         Closure* body = clvalue(frame->func);
                         // Calling a metamethod's saved body from its hook is
                         // still an activation of that same shared metamethod.
                         // Resolve its identity through the active caller only;
                         // standalone calls to the saved clone keep their identity.
+                        std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);
                         for (CallInfo* caller = frame - 1; caller > L1->base_ci; --caller)
                         {
                             if (!caller->func || !ttisfunction(caller->func))
@@ -2365,7 +2382,7 @@ static int debug_info_wrapper(lua_State* L)
     else
     {
         const int nargs = top;
-        lua_rawgetfield(L, LUA_REGISTRYINDEX, ("__orion_orig_dbg_info"));
+        lua_rawgetfield(L, LUA_REGISTRYINDEX, ("__haze_orig_dbg_info"));
         lua_insert(L, 1);
         lua_call(L, nargs, LUA_MULTRET);
         results = lua_gettop(L);
@@ -2483,7 +2500,7 @@ static int debug_traceback_wrapper(lua_State* L)
     else
     {
         const int nargs = lua_gettop(L);
-        lua_rawgetfield(L, LUA_REGISTRYINDEX, ("__orion_orig_dbg_traceback"));
+        lua_rawgetfield(L, LUA_REGISTRYINDEX, ("__haze_orig_dbg_traceback"));
         lua_insert(L, 1);
         lua_call(L, nargs, LUA_MULTRET);
         results = lua_gettop(L);
@@ -2512,7 +2529,10 @@ static int debug_traceback_wrapper(lua_State* L)
             if (lua_isfunction(L1, -1))
             {
                 Closure* cl = clvalue(index2addr(L1, -1));
-                isHidden = cl && HiddenClosures.contains(cl);
+                {
+                    std::shared_lock<std::shared_mutex> lk(HiddenClosuresMutex);
+                    isHidden = cl && HiddenClosures.contains(cl);
+                }
                 if (!isHidden && cl && !cl->isC && cl->l.p && cl->l.p->debugname)
                     fallbackName = getstr(cl->l.p->debugname);
             }
@@ -2649,9 +2669,12 @@ static int debug_traceback_wrapper(lua_State* L)
 
 void ensure_debug_info_hook(lua_State* L)
 {
-    static global_State* s_patchedGlobal = nullptr;
-    if (L && L->global && L->global == s_patchedGlobal && OrigDebugInfoFn)
-        return;
+    if (L && L->global && OrigDebugInfoFn)
+    {
+        std::lock_guard<std::mutex> lk(g_patchedGlobalsMutex);
+        if (s_patchedDebugInfoGlobals.contains(L->global))
+            return;
+    }
 
     const int top = lua_gettop(L);
 
@@ -2686,15 +2709,21 @@ void ensure_debug_info_hook(lua_State* L)
         }
         lua_settop(ML, mTop);
     }
-    if (OrigDebugInfoFn && L)
-        s_patchedGlobal = L->global;
+    if (OrigDebugInfoFn && L && L->global)
+    {
+        std::lock_guard<std::mutex> lk(g_patchedGlobalsMutex);
+        s_patchedDebugInfoGlobals.insert(L->global);
+    }
 }
 
 void ensure_debug_traceback_hook(lua_State* L)
 {
-    static global_State* s_patchedGlobal = nullptr;
-    if (L && L->global && L->global == s_patchedGlobal && OrigDebugTracebackFn)
-        return;
+    if (L && L->global && OrigDebugTracebackFn)
+    {
+        std::lock_guard<std::mutex> lk(g_patchedGlobalsMutex);
+        if (s_patchedDebugTracebackGlobals.contains(L->global))
+            return;
+    }
 
     const int top = lua_gettop(L);
 
@@ -2729,14 +2758,22 @@ void ensure_debug_traceback_hook(lua_State* L)
         }
         lua_settop(ML, mTop);
     }
-    if (OrigDebugTracebackFn && L)
-        s_patchedGlobal = L->global;
+    if (OrigDebugTracebackFn && L && L->global)
+    {
+        std::lock_guard<std::mutex> lk(g_patchedGlobalsMutex);
+        s_patchedDebugTracebackGlobals.insert(L->global);
+    }
 }
 
 static int error_hidden_wrapper(lua_State* L)
 {
     const int nargs = lua_gettop(L);
-    if (nargs >= 1 && lua_isstring(L, 1) && !HiddenClosures.empty())
+    bool hasHidden = false;
+    {
+        std::shared_lock<std::shared_mutex> lk(HiddenClosuresMutex);
+        hasHidden = !HiddenClosures.empty();
+    }
+    if (nargs >= 1 && lua_isstring(L, 1) && hasHidden)
     {
         const int level = (nargs >= 2 && !lua_isnil(L, 2)) ? static_cast<int>(luaL_checkinteger(L, 2)) : 1;
         if (level > 0)
@@ -2746,7 +2783,13 @@ static int error_hidden_wrapper(lua_State* L)
             {
                 Closure* cl = lua_isfunction(L, -1) ? clvalue(index2addr(L, -1)) : nullptr;
                 lua_pop(L, 1);
-                if (cl && HiddenClosures.contains(cl))
+                bool clHidden = false;
+                if (cl)
+                {
+                    std::shared_lock<std::shared_mutex> lk(HiddenClosuresMutex);
+                    clHidden = HiddenClosures.contains(cl);
+                }
+                if (clHidden)
                 {
                     // Error raised at a hidden frame: keep the message exactly as written.
                     lua_pushvalue(L, 1);
@@ -2824,6 +2867,17 @@ static void resolve_fenv_target(lua_State* L, bool opt)
         luaL_error(L, ("no function environment for tail call at level %d"), level);
 }
 
+LuaTable* ResolveOriginalEnv(Closure* fn)
+{
+    if (!fn)
+        return nullptr;
+    std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);
+    auto it = HookRecords.find(fn);
+    if (it != HookRecords.end() && it->second.OriginalClosure && it->second.OriginalClosure->env)
+        return it->second.OriginalClosure->env;
+    return fn->env;
+}
+
 inline int getfenv(lua_State* L)
 {
     const bool directArg = lua_isfunction(L, 1);
@@ -2864,7 +2918,19 @@ inline int getfenv(lua_State* L)
     }
     else
     {
-        lua_getfenv(L, -1);
+        Closure* fn = clvalue(index2addr(L, -1));
+        LuaTable* origEnv = ResolveOriginalEnv(fn);
+        if (origEnv && origEnv != fn->env)
+        {
+            lua_pop(L, 1);
+            luaC_threadbarrier(L);
+            sethvalue(L, L->top, origEnv);
+            incr_top(L);
+        }
+        else
+        {
+            lua_getfenv(L, -1);
+        }
     }
 
     lua_setsafeenv(L, -1, false);
@@ -3780,6 +3846,7 @@ int ishiddenstack(lua_State* L)
     if (lua_isfunction(L, 1))
     {
         Closure* cl = clvalue(index2addr(L, 1));
+        std::shared_lock<std::shared_mutex> lk(HiddenClosuresMutex);
         lua_pushboolean(L, HiddenClosures.contains(cl) ? 1 : 0);
         return 1;
     }
@@ -3797,6 +3864,7 @@ int ishiddenstack(lua_State* L)
         if (ci && ci->func && ttisfunction(ci->func))
         {
             Closure* cl = clvalue(ci->func);
+            std::shared_lock<std::shared_mutex> lk(HiddenClosuresMutex);
             lua_pushboolean(L, HiddenClosures.contains(cl) ? 1 : 0);
             return 1;
         }

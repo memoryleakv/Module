@@ -54,33 +54,18 @@ std::unordered_map<global_State*, LiveGlobalRecord> g_liveGlobals;
 
 bool IsReadableAddress(uintptr_t address)
 {
-    if (address < 0x10000 || address > 0x7FFFFFFFFFFF)
-        return false;
-    __try
-    {
-        MEMORY_BASIC_INFORMATION info{};
-        if (!VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)))
-            return false;
-        if (info.State != MEM_COMMIT)
-            return false;
-        if (info.Protect & (PAGE_NOACCESS | PAGE_GUARD))
-            return false;
-        const DWORD protect = info.Protect & 0xFF;
-        if (protect == PAGE_NOACCESS || protect == PAGE_EXECUTE)
-            return false;
-        return true;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        return false;
-    }
+    constexpr DWORD kReadableProtect =
+        PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+        PAGE_EXECUTE_WRITECOPY;
+    return Reflection::can_read_with_protect(address, 1, kReadableProtect);
 }
 
 bool IsReadableRange(uintptr_t address, size_t size)
 {
-    if (size == 0 || address > UINTPTR_MAX - (size - 1))
-        return false;
-    return IsReadableAddress(address) && IsReadableAddress(address + size - 1);
+    constexpr DWORD kReadableProtect =
+        PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+        PAGE_EXECUTE_WRITECOPY;
+    return Reflection::can_read_with_protect(address, size, kReadableProtect);
 }
 
 bool ReadThreadState(lua_State* state, global_State*& outGlobal, lua_State*& outMain)
@@ -968,20 +953,23 @@ int L_GetActorStates(lua_State* L)
     return 1;
 }
 
-void ResetLibraryState()
+void ResetLibraryState(bool releaseLuaRefs)
 {
     std::unordered_set<int> refs;
     lua_State* resetState = nullptr;
     global_State* resetGlobal = nullptr;
     lua_State* resetMain = nullptr;
-    if (ReadThreadState(Shared::ExploitThread, resetGlobal, resetMain))
-        resetState = Shared::ExploitThread;
-    else if (ReadThreadState(Shared::RobloxState, resetGlobal, resetMain))
-        resetState = Shared::RobloxState;
-    else
+    if (releaseLuaRefs)
     {
-        resetGlobal = nullptr;
-        resetMain = nullptr;
+        if (ReadThreadState(Shared::ExploitThread, resetGlobal, resetMain))
+            resetState = Shared::ExploitThread;
+        else if (ReadThreadState(Shared::RobloxState, resetGlobal, resetMain))
+            resetState = Shared::RobloxState;
+        else
+        {
+            resetGlobal = nullptr;
+            resetMain = nullptr;
+        }
     }
     {
         std::lock_guard<std::mutex> lock(g_eventMutex);
@@ -1004,7 +992,7 @@ void ResetLibraryState()
         std::lock_guard<std::mutex> lock(g_liveGlobalMutex);
         g_liveGlobals.clear();
     }
-    if (resetState && IsReadableThreadState(resetState))
+    if (releaseLuaRefs && resetState && IsReadableThreadState(resetState))
         for (int ref : refs)
             lua_unref(resetState, ref);
 }

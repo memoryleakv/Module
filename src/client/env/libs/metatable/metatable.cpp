@@ -342,15 +342,7 @@ int hasmetafield(lua_State* L)
 int hasmetatable(lua_State* L)
 {
     luaL_checkany(L, 1);
-    if (lua_getmetatable(L, 1))
-    {
-        lua_pop(L, 1);
-        lua_pushboolean(L, 1);
-    }
-    else
-    {
-        lua_pushboolean(L, 0);
-    }
+    lua_pushboolean(L, lua_getmetatable(L, 1) != 0);
     return 1;
 }
 

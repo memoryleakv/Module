@@ -1,4 +1,5 @@
 #include "client/env/libs/emu/emu.hpp"
+#include "core/auth/license_guard.hpp"
 #include "core/autoexec/autoexec.hpp"
 #include "core/bridge/bridge.hpp"
 #include "core/communication/communication.hpp"
@@ -27,10 +28,6 @@
 #include <filesystem>
 #include <thread>
 
-extern "C" __declspec(dllimport) long __stdcall NtProtectVirtualMemory(void* process, void** base, size_t* size,
-                                                                       unsigned long new_protect,
-                                                                       unsigned long* old_protect);
-
 namespace
 {
 enum class LuauPatchResult : int
@@ -45,7 +42,6 @@ enum class LuauPatchResult : int
 std::atomic<HMODULE> g_module{nullptr};
 std::atomic<bool> g_mainStarted{false};
 std::atomic<LuauPatchResult> g_luauPatchResult{LuauPatchResult::ModuleMissing};
-std::atomic<DWORD> g_luauPatchError{0};
 } // namespace
 
 bool patch(void* address, const void* bytes, size_t length)
@@ -59,23 +55,7 @@ bool patch(void* address, const void* bytes, size_t length)
     // executable while patched: another thread can execute this page at
     // any moment, and a non-exec intermediate state NX-faults it.
     if (!VirtualProtect(address, length, PAGE_EXECUTE_WRITECOPY, &old))
-    {
-        // Hyperion can reject WRITECOPY on the image; fall back to full RWX.
-        if (!VirtualProtect(address, length, PAGE_EXECUTE_READWRITE, &old))
-        {
-            // User-mode VirtualProtect is hooked/blocked by the client guard;
-            // go straight to the ntdll syscall wrapper.
-            void* base = address;
-            size_t size = length;
-            unsigned long oldp = 0;
-            if (NtProtectVirtualMemory(GetCurrentProcess(), &base, &size, PAGE_EXECUTE_READWRITE, &oldp) < 0)
-            {
-                g_luauPatchError.store(GetLastError(), std::memory_order_release);
-                return false;
-            }
-            old = oldp;
-        }
-    }
+        return false;
 
     memcpy(address, bytes, length);
     FlushInstructionCache(GetCurrentProcess(), address, length);
@@ -113,7 +93,7 @@ void MainThread(HMODULE hModule)
     BuildIdentity::Initialize();
     PeMarker::Touch();
     Health::Initialize();
-    // Injected from OrionUI.exe? The host drops a per-PID marker before
+    // Injected from Haze UI? The host drops a per-PID marker before
     // LoadLibrary; switch to external mode so the internal main panel stays
     // hidden while notifications and explorer tools keep rendering.
     {
@@ -121,13 +101,13 @@ void MainThread(HMODULE hModule)
         if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) > 0 && local[0])
         {
             std::error_code ec;
-            const std::filesystem::path marker = std::filesystem::path(local) / L"Orion" /
+            const std::filesystem::path marker = std::filesystem::path(local) / L"Haze" /
                                                  (L"external-" + std::to_wstring(GetCurrentProcessId()) + L".flag");
             if (std::filesystem::exists(marker, ec))
             {
                 std::filesystem::remove(marker, ec);
                 module::core::graphics::ui::SetExternalUIMode(true);
-                LOG_INFO("Module", "Injected from OrionUI; external UI mode enabled");
+                LOG_INFO("Module", "Injected from Haze UI; external UI mode enabled");
             }
         }
     }
@@ -165,35 +145,32 @@ void MainThread(HMODULE hModule)
         LOG_ERROR("Module", "LuauLoadDtc skipped: unexpected opcode at target");
         break;
     case LuauPatchResult::PatchFailed:
-        // Hyperion write-protects the client image; when the page cannot be
-        // opened this is expected, not a failure to report.
-        LOGF("Module", "LuauLoadDtc patch skipped: client image write-protected (gle=%lu)",
-             static_cast<unsigned long>(g_luauPatchError.load(std::memory_order_acquire)));
+        LOG_ERROR("Module", "LuauLoadDtc failed: could not change page protection or write patch");
         break;
     }
 
-    // Shared data lives in %LOCALAPPDATA%\Roblox\Versions\Orion, next to the
-    // Roblox version-* folders, so Workspace, Scripts and settings survive
-    // Roblox updates. Fall back to %LOCALAPPDATA%\Roblox\Versions\Orion when
-    // the module path is unknown.
-    std::filesystem::path orionRoot;
-    wchar_t modulePath[MAX_PATH] = {};
-    if (GetModuleFileNameW(hModule, modulePath, MAX_PATH) > 0)
-    {
-        const std::filesystem::path moduleDir = std::filesystem::path(modulePath).parent_path();
-        if (!moduleDir.empty() && !moduleDir.parent_path().empty())
-            orionRoot = moduleDir.parent_path() / ModuleInfo::ExecutorName;
-    }
-    if (orionRoot.empty())
+    // Shared data lives in %LOCALAPPDATA%\Haze (Workspace, Scripts, Autoexec, etc.)
+    // so scripts and settings survive Roblox version folder updates.
+    std::filesystem::path hazeRoot;
     {
         char localAppData[MAX_PATH] = {};
         if (GetEnvironmentVariableA(("LOCALAPPDATA"), localAppData, MAX_PATH) && localAppData[0] != '\0')
-            orionRoot = std::filesystem::path(localAppData) / "Roblox" / "Versions" / ModuleInfo::ExecutorName;
-        else
-            orionRoot = std::filesystem::path(ModuleInfo::ExecutorName);
+            hazeRoot = std::filesystem::path(localAppData) / ModuleInfo::ExecutorName;
     }
-    Shared::workspace_folder = orionRoot / "Workspace";
-    Shared::scripts_folder = orionRoot / "Scripts";
+    if (hazeRoot.empty())
+    {
+        wchar_t modulePath[MAX_PATH] = {};
+        if (GetModuleFileNameW(hModule, modulePath, MAX_PATH) > 0)
+        {
+            const std::filesystem::path moduleDir = std::filesystem::path(modulePath).parent_path();
+            if (!moduleDir.empty() && !moduleDir.parent_path().empty())
+                hazeRoot = moduleDir.parent_path() / ModuleInfo::ExecutorName;
+        }
+    }
+    if (hazeRoot.empty())
+        hazeRoot = std::filesystem::path(ModuleInfo::ExecutorName);
+    Shared::workspace_folder = hazeRoot / "Workspace";
+    Shared::scripts_folder = hazeRoot / "Scripts";
 
     {
         std::error_code ec;
@@ -201,6 +178,17 @@ void MainThread(HMODULE hModule)
         std::filesystem::create_directories(Shared::scripts_folder, ec);
     }
     module::core::graphics::ui::ensure_builtin_scripts();
+
+    if (!LicenseGuard::Initialize())
+    {
+        LOG_ERROR("Auth", "License verification failed: %s", LicenseGuard::FailureReason().c_str());
+        Health::SetState(Health::State::Degraded, "license verification failed");
+        module::core::graphics::graphics->initialize();
+        module::core::graphics::ui::c_ui::queue_toast("Haze Auth", LicenseGuard::FailureReason());
+        return;
+    }
+
+    LicenseGuard::StartHeartbeatLoop();
 
     AutoExec::Initialize();
     Health::SetComponent("AutoExec", true, "watcher ready");
@@ -218,10 +206,10 @@ void MainThread(HMODULE hModule)
                          module::core::graphics::graphics->is_initialized ? "initialized" : "swapchain not ready");
 }
 
-// Called by the emulator (see orion::emu_api::ATTACH_EXPORT) on its loader
+// Called by the emulator (see haze::emu_api::ATTACH_EXPORT) on its loader
 // thread right after LoadLibraryW. Attach stores the table, then the module
 // thread starts, so the table is in place before the first environment build.
-extern "C" __declspec(dllexport) void orion_emu_attach(const orion::emu_api::Api* api)
+extern "C" __declspec(dllexport) void haze_emu_attach(const haze::emu_api::Api* api)
 {
     EmuBridge::Attach(api);
 
@@ -243,6 +231,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
 #ifdef _DEBUG
         CrashHandler::Initialize();
+#else
+        CrashHandler::InitializeRelease();
 #endif
     }
 

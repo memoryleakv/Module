@@ -22,14 +22,14 @@ std::wstring AppDataDirectory()
     return path;
 }
 
-std::wstring OrionDataDirectory()
+std::wstring HazeDataDirectory()
 {
-    return AppDataDirectory() + L"\\Orion";
+    return AppDataDirectory() + L"\\Haze";
 }
 
 std::wstring MarkerPath(const wchar_t* name)
 {
-    return OrionDataDirectory() + L"\\" + name;
+    return HazeDataDirectory() + L"\\" + name;
 }
 
 bool MarkerPresent(const wchar_t* name)
@@ -95,6 +95,12 @@ PolledMarker& FpsOverlayMarker()
     return marker;
 }
 
+PolledMarker& SpoofPotassiumMarker()
+{
+    static PolledMarker marker;
+    return marker;
+}
+
 bool PollMarker(PolledMarker& marker, const wchar_t* name)
 {
     const ULONGLONG now = GetTickCount64();
@@ -112,7 +118,7 @@ void UpdatePolledMarker(PolledMarker& marker, bool present)
 
 void SetMarkerPresent(const wchar_t* name, bool present)
 {
-    const std::wstring dir = OrionDataDirectory();
+    const std::wstring dir = HazeDataDirectory();
     CreateDirectoryW(dir.c_str(), nullptr);
 
     const std::wstring path = MarkerPath(name);
@@ -141,10 +147,7 @@ bool OthEnabled()
 
 bool RaknetEnabled()
 {
-    if (MarkerPresent(L"raknet.off"))
-        return false;
-    (void)PollMarker(RaknetMarker(), L"raknet.on");
-    return true;
+    return PollMarker(RaknetMarker(), L"raknet.on");
 }
 
 bool NetEnabled()
@@ -180,6 +183,11 @@ bool McpEnabled()
 bool FpsOverlayEnabled()
 {
     return PollMarker(FpsOverlayMarker(), L"fps-overlay.on");
+}
+
+bool SpoofPotassiumEnabled()
+{
+    return PollMarker(SpoofPotassiumMarker(), L"spoof-potassium.on");
 }
 
 void SetOthEnabled(bool enabled)
@@ -233,5 +241,11 @@ void SetFpsOverlayEnabled(bool enabled)
 {
     SetMarkerPresent(L"fps-overlay.on", enabled);
     UpdatePolledMarker(FpsOverlayMarker(), enabled);
+}
+
+void SetSpoofPotassiumEnabled(bool enabled)
+{
+    SetMarkerPresent(L"spoof-potassium.on", enabled);
+    UpdatePolledMarker(SpoofPotassiumMarker(), enabled);
 }
 } // namespace FeatureGates
