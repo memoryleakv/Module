@@ -567,7 +567,6 @@ static int g_InitExceptionCount = 0;
 constexpr int kMaxInitExceptions = 3;
 
 static std::atomic<uint64_t> g_LastStepTickMs{0};
-static std::atomic<uint64_t> g_LoadingStartTickMs{0};
 static std::atomic<DWORD> g_StepThreadId{0};
 static std::atomic<const char*> g_StepPhase{"idle"};
 static std::atomic<bool> g_InStepHook{false};
@@ -1259,36 +1258,6 @@ static void FinishResetToWaiting()
     Shared::CurrentTeleportState.store(Shared::TeleportState::Waiting, std::memory_order_release);
 }
 
-static bool ProbeDataModelIsLoaded(lua_State* mainThread)
-{
-    if (!mainThread || !CheckMemory(reinterpret_cast<uintptr_t>(mainThread)))
-        return false;
-
-    bool loaded = false;
-    const int savedTop = lua_gettop(mainThread);
-    lua_State* probe = lua_newthread(mainThread);
-    if (!probe)
-    {
-        lua_settop(mainThread, savedTop);
-        return false;
-    }
-    luaL_sandboxthread(probe);
-    task_scheduler::SetThreadCapabilities(probe, 8, MaxCapabilities);
-    lua_getglobal(probe, "game");
-    if (lua_isuserdata(probe, -1))
-    {
-        lua_getfield(probe, -1, "IsLoaded");
-        if (lua_isfunction(probe, -1))
-        {
-            lua_pushvalue(probe, -2);
-            if (lua_pcall(probe, 1, 1, 0) == LUA_OK)
-                loaded = lua_toboolean(probe, -1) != 0;
-        }
-    }
-    lua_settop(mainThread, savedTop);
-    return loaded;
-}
-
 static bool InitializeGameImpl()
 {
     if (Shared::IsInitializedOnGame.load(std::memory_order_acquire))
@@ -1324,15 +1293,6 @@ static bool InitializeGameImpl()
     if (!MainThread)
     {
         ReportSchedulerError("Native Lua state lookup returned no valid thread");
-        return false;
-    }
-
-    constexpr uint64_t kGameLoadedWaitCapMs = 10000;
-    const uint64_t loadingStarted = g_LoadingStartTickMs.load(std::memory_order_acquire);
-    const uint64_t elapsedLoadingMs = loadingStarted ? (GetTickCount64() - loadingStarted) : kGameLoadedWaitCapMs;
-    if (elapsedLoadingMs < kGameLoadedWaitCapMs && !ProbeDataModelIsLoaded(MainThread))
-    {
-        Health::SetPhase("waiting game:IsLoaded()");
         return false;
     }
 
@@ -1640,7 +1600,6 @@ void task_scheduler::TeleportHandler()
             continue;
         }
 
-        g_LoadingStartTickMs.store(GetTickCount64(), std::memory_order_release);
         Shared::JobStepLocked.store(false, std::memory_order_release);
         Health::SetPhase("job hooked");
         LOGF("TaskScheduler", "Installed job step callback; original=%p", Shared::OriginalStepFunction);
