@@ -374,6 +374,7 @@ struct ProxyEventTarget
     lua_State* vmMain = nullptr;
     int signalRef = LUA_NOREF;
     int fireRef = LUA_NOREF;
+    uint64_t generation = 0;
 };
 
 std::mutex g_eventMutex;
@@ -602,7 +603,8 @@ static void GetProxyEvent(lua_State* L, int proxyIdx)
         RegisterLiveGlobal(currentGlobal, currentMain, false, 0);
         lua_State* vmMain = currentMain ? currentMain : L;
         std::lock_guard<std::mutex> lock(g_eventMutex);
-        g_eventTargets.push_back(ProxyEventTarget{currentGlobal, vmMain, signalRef, fireRef});
+        g_eventTargets.push_back(ProxyEventTarget{currentGlobal, vmMain, signalRef, fireRef,
+                                                  Shared::StateGeneration.load(std::memory_order_acquire)});
     }
 
     lua_remove(L, eventsIdx);
@@ -971,13 +973,16 @@ int L_GetActorStates(lua_State* L)
 void ResetLibraryState()
 {
     std::unordered_set<int> refs;
+    const uint64_t currentGen = Shared::StateGeneration.load(std::memory_order_acquire);
     lua_State* resetState = nullptr;
     global_State* resetGlobal = nullptr;
     lua_State* resetMain = nullptr;
-    if (ReadThreadState(Shared::ExploitThread, resetGlobal, resetMain))
-        resetState = Shared::ExploitThread;
-    else if (ReadThreadState(Shared::RobloxState, resetGlobal, resetMain))
-        resetState = Shared::RobloxState;
+    lua_State* exploitThread = Shared::LoadExploitThread();
+    lua_State* robloxState = Shared::LoadRobloxState();
+    if (ReadThreadState(exploitThread, resetGlobal, resetMain))
+        resetState = exploitThread;
+    else if (ReadThreadState(robloxState, resetGlobal, resetMain))
+        resetState = robloxState;
     else
     {
         resetGlobal = nullptr;
@@ -987,7 +992,7 @@ void ResetLibraryState()
         std::lock_guard<std::mutex> lock(g_eventMutex);
         for (const auto& target : g_eventTargets)
         {
-            if (!resetGlobal || target.global != resetGlobal)
+            if (!resetGlobal || target.global != resetGlobal || target.generation != currentGen)
                 continue;
             if (target.signalRef > LUA_REFNIL)
                 refs.insert(target.signalRef);

@@ -1026,6 +1026,7 @@ void Reset(const char* Reason = "unknown")
     Actor::ResetLibraryState();
     Miscellaneous::ResetLibraryState();
     Oth::ResetLibrary();
+    RemoteSpy::ResetLibraryState();
     Execution::ResetPerfState();
     Hooks::ResetHookState();
 
@@ -1405,7 +1406,7 @@ static bool InitializeGame()
         {
             Shared::JobStepLocked.store(true, std::memory_order_release);
             snprintf(Message, sizeof(Message),
-                     "Initialization exception 0x%08lX during %s (%d/%d) â€” locking step hook to stop retries",
+                     "Initialization exception 0x%08lX during %s (%d/%d) — locking step hook to stop retries",
                      GetExceptionCode(), InitializationPhase, g_InitExceptionCount, kMaxInitExceptions);
             MarkInitFailed(Message);
         }

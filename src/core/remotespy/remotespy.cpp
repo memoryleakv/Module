@@ -877,6 +877,17 @@ bool HandleOutgoingCall(lua_State* L, int targetIdx, std::string_view method, in
     return false;
 }
 
+void ResetLibraryState()
+{
+    State& st = GetState();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    st.watcher_installed = false;
+    st.watcher_generation = Shared::StateGeneration.load(std::memory_order_acquire);
+    st.watcher_lua = nullptr;
+    st.attached_instances.clear();
+    st.pending_execute.clear();
+}
+
 void Tick(lua_State* L)
 {
     if (!L)

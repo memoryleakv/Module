@@ -41,6 +41,7 @@ struct CallInfo
 };
 
 void RegisterLua(lua_State* L);
+void ResetLibraryState();
 void Tick(lua_State* L);
 bool HandleOutgoingCall(lua_State* L, int targetIdx, std::string_view method, int argStart, int argEnd);
 void Snapshot(std::vector<RemoteInfo>& remotes, std::vector<CallInfo>& calls);
