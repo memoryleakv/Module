@@ -328,6 +328,16 @@ static std::string serr(const char* r)
     return l ? std::string(l) : std::string(r);
 }
 
+static void throw_client_error(lua_State* L)
+{
+    if (Roblox::LuaD_Throw)
+    {
+        Roblox::LuaD_Throw(L, LUA_ERRRUN);
+        return;
+    }
+    lua_error(L);
+}
+
 static std::unordered_map<Closure*, Closure*> s_wm;
 static int _wp(lua_State* L);
 static int _wc(lua_State* L, int st);
@@ -335,10 +345,16 @@ static int _wp(lua_State* L)
 {
     if (!L->ci || !L->ci->func || L->ci->func->tt != LUA_TFUNCTION)
         return 0;
-    auto it = s_wm.find(clvalue(L->ci->func));
-    if (it == s_wm.end() || !it->second)
+    Closure* t = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> oth_lock(g_othStateMutex);
+        auto it = s_wm.find(clvalue(L->ci->func));
+        if (it == s_wm.end() || !it->second)
+            return 0;
+        t = it->second;
+    }
+    if (!alive(t))
         return 0;
-    Closure* t = it->second;
     if (t->isC && t->c.f != _wp)
     {
         luaC_threadbarrier(L);
@@ -351,34 +367,7 @@ static int _wp(lua_State* L)
     luaC_threadbarrier(L);
     setclvalue(L, L->top++, t);
     lua_insert(L, 1);
-    L->ci->flags |= LUA_CALLINFO_HANDLE;
-    ++L->baseCcalls;
-    bool rb = false;
-    if (L->nCcalls >= LUAI_MAXCCALLS - 2)
-    {
-        L->nCcalls -= 2;
-        rb = true;
-    }
-    int st = lua_pcall(L, n, LUA_MULTRET, 0);
-    if (rb)
-        L->nCcalls += 2;
-    --L->baseCcalls;
-    if (st == LUA_YIELD || st == 1 || st == 6 || st == 127)
-        return -1;
-    if (st != LUA_OK)
-    {
-        const char* r = lua_tostring(L, -1);
-        if (r && std::strcmp(r, ("attempt to yield across metamethod/C-call boundary")) == 0)
-            return lua_yield(L, 0);
-        auto e = serr(r);
-        lua_pop(L, 1);
-        lua_pushlstring(L, e.c_str(), e.size());
-        lua_error(L);
-    }
-    expandstacklimit(L, L->top);
-    if (L->status == LUA_YIELD || L->status == LUA_BREAK || L->status == SCHEDULED_REENTRY)
-        return -1;
-    return lua_gettop(L);
+    return lua_pcallyieldable(L, n, LUA_MULTRET, 0);
 }
 static int _wc(lua_State* L, int st)
 {
@@ -391,14 +380,16 @@ static int _wc(lua_State* L, int st)
         {
             lua_pop(L, 1);
             lua_pushstring(L, ("C stack overflow"));
-            lua_error(L);
+            throw_client_error(L);
+            return 0;
         }
         if (r && std::strcmp(r, ("attempt to yield across metamethod/C-call boundary")) == 0)
             return lua_yield(L, 0);
         auto e = serr(r);
         lua_pop(L, 1);
         lua_pushlstring(L, e.c_str(), e.size());
-        lua_error(L);
+        throw_client_error(L);
+        return 0;
     }
     return lua_gettop(L);
 }
@@ -407,10 +398,13 @@ static Closure* owrap(lua_State* L, int i)
     Closure* inner = clvalue(luaA_toobject(L, i));
     lua_pushcclosurek(L, _wp, nullptr, 0, _wc);
     Closure* px = clvalue(luaA_toobject(L, -1));
-    lua_State* rL = Shared::RobloxState;
+    lua_State* rL = Shared::LoadRobloxState();
     if (rL && rL->gt && IsPtrValid((uintptr_t)rL->gt))
         px->env = rL->gt;
-    s_wm[px] = inner;
+    {
+        std::lock_guard<std::recursive_mutex> oth_lock(g_othStateMutex);
+        s_wm[px] = inner;
+    }
     s_gc.prot(L, px);
     s_gc.prot(L, inner);
     lua_pop(L, 1);
@@ -431,14 +425,19 @@ static std::unordered_map<lua_State*, lua_State*> g_hp, g_ph;
 static std::unordered_map<lua_State*, Closure*> g_cb;
 static std::unordered_map<lua_State*, int> g_cbRef;
 static Closure* make_chain_closure(lua_State* L, Closure* target, int idx);
-static std::unordered_map<lua_State*, int> g_pr;
-static void set_pr_ref(lua_State* L)
+struct PrRef
+{
+    lua_State* state = nullptr;
+    int ref = LUA_NOREF;
+};
+static std::unordered_map<lua_State*, PrRef> g_pr;
+static void set_pr_ref(lua_State* owner, lua_State* refThread)
 {
     std::lock_guard<std::recursive_mutex> oth_lock(g_othStateMutex);
-    auto it = g_pr.find(L);
-    if (it != g_pr.end() && it->second > LUA_REFNIL)
-        lua_unref(L, it->second);
-    g_pr[L] = lua_ref(L, -1);
+    auto it = g_pr.find(owner);
+    if (it != g_pr.end() && it->second.ref > LUA_REFNIL && it->second.state)
+        lua_unref(it->second.state, it->second.ref);
+    g_pr[owner] = PrRef{refThread, lua_ref(refThread, -1)};
 }
 static std::unordered_map<lua_State*, OReq> g_rq;
 static std::unordered_set<lua_State*> g_pn;
@@ -451,6 +450,7 @@ lua_State* GetOriginalThread(lua_State* L)
 {
     if (!L)
         return nullptr;
+    std::lock_guard<std::recursive_mutex> oth_lock(g_othStateMutex);
     auto it = g_hp.find(L);
     if (it == g_hp.end() || !it->second)
         return nullptr;
@@ -513,32 +513,16 @@ static void dclean(lua_State* L, Closure* o)
     if (fi != g_fwd.end())
         g_fwd.erase(fi);
 }
-static std::unordered_set<lua_State*> g_borrowedUd;
-
-struct BaseCcallsGuard
-{
-    lua_State* t;
-    explicit BaseCcallsGuard(lua_State* s) : t(s)
-    {
-        ++t->baseCcalls;
-    }
-    ~BaseCcallsGuard()
-    {
-        --t->baseCcalls;
-    }
-};
-
 static void hlclean(lua_State* L, lua_State* hl)
 {
     if (!L || !hl)
         return;
     std::lock_guard<std::recursive_mutex> oth_lock(g_othStateMutex);
-    if (g_borrowedUd.erase(hl) > 0 && hl->userdata == L->userdata && hl->status != LUA_YIELD)
-        hl->userdata = nullptr;
     auto ri = g_pr.find(L);
     if (ri != g_pr.end())
     {
-        lua_unref(L, ri->second);
+        if (ri->second.ref > LUA_REFNIL && ri->second.state)
+            lua_unref(ri->second.state, ri->second.ref);
         g_pr.erase(ri);
     }
     g_hp.erase(hl);
@@ -563,11 +547,24 @@ static int oproxy_impl(lua_State* L)
 {
     Closure* self = clvalue(L->ci->func);
     if (self->nupvalues < 1 || self->c.upvals[0].tt != LUA_TFUNCTION)
-        luaL_error(L, ("oth: bad proxy"));
+    {
+        lua_pushstring(L, ("oth: bad proxy"));
+        throw_client_error(L);
+        return 0;
+    }
     Closure* orig = clvalue(&self->c.upvals[0]);
     if (!alive(orig))
-        luaL_error(L, ("oth: collected"));
-    if (!g_hp.count(L) || !lua_isyieldable(L))
+    {
+        lua_pushstring(L, ("oth: collected"));
+        throw_client_error(L);
+        return 0;
+    }
+    bool isHookThread = false;
+    {
+        std::lock_guard<std::recursive_mutex> oth_lock(g_othStateMutex);
+        isHookThread = g_hp.count(L) > 0;
+    }
+    if (!isHookThread || !lua_isyieldable(L))
     {
         int n = lua_gettop(L);
         lua_rawcheckstack(L, 2);
@@ -599,7 +596,10 @@ static int oproxy_impl(lua_State* L)
     }
     rq.argsRef = lua_ref(L, -1);
     lua_pop(L, 1);
-    g_rq[L] = std::move(rq);
+    {
+        std::lock_guard<std::recursive_mutex> oth_lock(g_othStateMutex);
+        g_rq[L] = std::move(rq);
+    }
     lua_settop(L, 0);
     return lua_yield(L, 0);
 }
@@ -621,12 +621,7 @@ static int preq_impl(lua_State* L, lua_State* hl)
             lua_unref(L, rq.argsRef);
         lua_rawcheckstack(hl, 1);
         lua_pushstring(hl, ("oth: collected"));
-        int s = 0;
-        {
-            BaseCcallsGuard cc(hl);
-            s = lua_resume(hl, L, 0);
-        }
-        return s;
+        return lua_resume(hl, L, 0);
     }
     lua_settop(L, 0);
     lua_rawcheckstack(L, rq.argCount + 4);
@@ -662,7 +657,7 @@ static int preq_impl(lua_State* L, lua_State* hl)
     g_pn.insert(L);
     try
     {
-        luaD_call(L, L->top - rq.argCount - 1, LUA_MULTRET);
+        luaD_callint(L, L->top - rq.argCount - 1, LUA_MULTRET, lua_isyieldable(L) != 0);
     }
     catch (...)
     {
@@ -678,7 +673,7 @@ static int preq_impl(lua_State* L, lua_State* hl)
         hlclean(L, hl);
         lua_rawcheckstack(L, 2);
         lua_pushlstring(L, errMsg.data(), errMsg.size());
-        lua_error(L);
+        throw_client_error(L);
         return -1;
     }
     if (L->status == LUA_YIELD || L->status == LUA_BREAK || L->status == SCHEDULED_REENTRY)
@@ -697,11 +692,7 @@ static int preq_impl(lua_State* L, lua_State* hl)
         lua_rawcheckstack(hl, nr);
         lua_xmove(L, hl, nr);
     }
-    int s = 0;
-    {
-        BaseCcallsGuard cc(hl);
-        s = lua_resume(hl, L, nr);
-    }
+    const int s = lua_resume(hl, L, nr);
     if (hl->ci && hl->ci->top < hl->top)
         hl->ci->top = hl->top;
     return s;
@@ -778,14 +769,16 @@ static int H_impl(lua_State* L)
             return -1;
         return lua_gettop(L);
     }
-    lua_rawcheckstack(L, 2);
-    lua_State* hl = lua_newthread(L);
-    set_pr_ref(L);
-    lua_pop(L, 1);
-    if (L->userdata && !hl->userdata)
+    lua_State* const exploit = Shared::LoadExploitThread();
+    lua_State* const anchor = (exploit && exploit->global == L->global) ? exploit : L;
+    lua_rawcheckstack(anchor, 2);
+    lua_State* hl = lua_newthread(anchor);
+    set_pr_ref(L, anchor);
+    lua_pop(anchor, 1);
+    if (hl->userdata && IsPtrValid(reinterpret_cast<uintptr_t>(hl->userdata)))
     {
-        hl->userdata = L->userdata;
-        g_borrowedUd.insert(hl);
+        hl->userdata->Identity = 8;
+        hl->userdata->Capabilities = Shared::MaxCapabilities;
     }
     if (snc)
         hl->namecall = snc;
@@ -820,7 +813,6 @@ static int H_impl(lua_State* L)
     int st = 0;
     try
     {
-        BaseCcallsGuard cc(hl);
         st = lua_resume(hl, nullptr, na);
     }
     catch (...)
@@ -836,19 +828,9 @@ static int H_impl(lua_State* L)
         }
         hlGuard.active = false;
         hlclean(L, hl);
-        lua_rawcheckstack(L, 3);
-        lua_getglobal(L, "error");
-        if (lua_isfunction(L, -1))
-        {
-            lua_pushstring(L, emsg.c_str());
-            lua_call(L, 1, 0);
-        }
-        else
-        {
-            lua_pop(L, 1);
-            lua_pushstring(L, emsg.c_str());
-            lua_error(L);
-        }
+        lua_rawcheckstack(L, 2);
+        lua_pushlstring(L, emsg.data(), emsg.size());
+        throw_client_error(L);
         return 0;
     }
     if (hl->ci && hl->ci->top < hl->top)
@@ -886,7 +868,7 @@ static int H_impl(lua_State* L)
         else
             lua_pushstring(L, ("oth: err"));
         hlclean(L, hl);
-        lua_error(L);
+        throw_client_error(L);
         return 0;
     }
     int nr = lua_gettop(hl);
@@ -908,22 +890,12 @@ static int H(lua_State* L)
     catch (...)
     {
         // The hook thread threw the client's own exception type. Re-raise it
-        // through the client's Lua error function so its pcall handler, not
+        // through the client's throw function so its pcall handler, not
         // ours, unwinds the call.
         LOGF("Oth", "H caught exception");
-        lua_rawcheckstack(L, 3);
-        lua_getglobal(L, "error");
-        if (lua_isfunction(L, -1))
-        {
-            lua_pushstring(L, "oth: hook error");
-            lua_call(L, 1, 0);
-        }
-        else
-        {
-            lua_pop(L, 1);
-            lua_pushstring(L, "oth: hook error");
-            lua_error(L);
-        }
+        lua_rawcheckstack(L, 2);
+        lua_pushstring(L, ("oth: hook error"));
+        throw_client_error(L);
         return 0;
     }
 }
@@ -959,11 +931,7 @@ static int HC_impl(lua_State* L, int status)
             lua_rawcheckstack(hl, nr);
             lua_xmove(L, hl, nr);
         }
-        int hs = 0;
-        {
-            BaseCcallsGuard cc(hl);
-            hs = lua_resume(hl, L, nr);
-        }
+        int hs = lua_resume(hl, L, nr);
         if (hl->ci && hl->ci->top < hl->top)
             hl->ci->top = hl->top;
         while (hs == LUA_YIELD && g_rq.count(hl))
@@ -999,7 +967,7 @@ static int HC_impl(lua_State* L, int status)
             }
             else
                 lua_pushstring(L, ("oth: aerr"));
-            lua_error(L);
+            throw_client_error(L);
             return 0;
         }
         int n = lua_gettop(hl);
@@ -1016,24 +984,22 @@ static int HC_impl(lua_State* L, int status)
         lua_rawcheckstack(hl, na);
         lua_xmove(L, hl, na);
     }
-    int hs = 0;
-    {
-        BaseCcallsGuard cc(hl);
-        hs = lua_resume(hl, L, na);
-    }
+    int hs = lua_resume(hl, L, na);
     if (hl->ci && hl->ci->top < hl->top)
         hl->ci->top = hl->top;
     if (L->status == LUA_YIELD || L->status == LUA_BREAK || L->status == SCHEDULED_REENTRY)
     {
         if (g_rq.count(hl))
             preq(L, hl);
-        lua_rawcheckstack(L, 1);
-        luaC_threadbarrier(L);
-        L->top->value.gc = reinterpret_cast<GCObject*>(hl);
-        L->top->tt = LUA_TTHREAD;
-        ++L->top;
-        set_pr_ref(L);
-        lua_pop(L, 1);
+        lua_State* const exploit = Shared::LoadExploitThread();
+        lua_State* const anchor = (exploit && exploit->global == L->global) ? exploit : L;
+        lua_rawcheckstack(anchor, 1);
+        luaC_threadbarrier(anchor);
+        anchor->top->value.gc = reinterpret_cast<GCObject*>(hl);
+        anchor->top->tt = LUA_TTHREAD;
+        ++anchor->top;
+        set_pr_ref(L, anchor);
+        lua_pop(anchor, 1);
         g_ph[L] = hl;
         hlGuard.active = false;
         return lua_yield(L, 0);
@@ -1050,7 +1016,7 @@ static int HC_impl(lua_State* L, int status)
         }
         else
             lua_pushstring(L, ("oth: cerr"));
-        lua_error(L);
+        throw_client_error(L);
         return 0;
     }
     int n = lua_gettop(hl);
@@ -1063,7 +1029,18 @@ static int HC_impl(lua_State* L, int status)
 }
 static int HC(lua_State* L, int status)
 {
-    return HC_impl(L, status);
+    try
+    {
+        return HC_impl(L, status);
+    }
+    catch (...)
+    {
+        LOGF("Oth", "HC caught exception");
+        lua_rawcheckstack(L, 2);
+        lua_pushstring(L, ("oth: hook error"));
+        throw_client_error(L);
+        return 0;
+    }
 }
 
 int api_hook(lua_State* L)
@@ -1190,14 +1167,22 @@ static int chain_dispatch(lua_State* L)
     std::lock_guard<std::recursive_mutex> oth_lock(g_othStateMutex);
     Closure* self = clvalue(L->ci->func);
     if (self->nupvalues < 2 || self->c.upvals[0].tt != LUA_TFUNCTION)
-        luaL_error(L, ("oth: bad hook chain"));
+    {
+        lua_pushstring(L, ("oth: bad hook chain"));
+        throw_client_error(L);
+        return 0;
+    }
     Closure* target = clvalue(&self->c.upvals[0]);
     const int idx = static_cast<int>(self->c.upvals[1].value.n);
     auto hi = g_hk.find(target);
     auto oi = g_oc.find(target);
     if (hi == g_hk.end() || oi == g_oc.end() || idx < 1 || idx > static_cast<int>(hi->second.size()) ||
         !alive(hi->second[idx - 1]) || !alive(oi->second))
-        luaL_error(L, ("oth: stale hook chain"));
+    {
+        lua_pushstring(L, ("oth: stale hook chain"));
+        throw_client_error(L);
+        return 0;
+    }
     Closure* hook = hi->second[idx - 1];
     Closure* oc = oi->second;
 
@@ -1285,7 +1270,11 @@ int api_grc(lua_State* L)
     if (i == g_cb.end() || !i->second || !alive(i->second))
     {
         if (!g_hp.count(L))
-            luaL_error(L, ("not running on a hook thread"));
+        {
+            lua_pushstring(L, ("not running on a hook thread"));
+            throw_client_error(L);
+            return 0;
+        }
         lua_pushnil(L);
         return 1;
     }
@@ -1884,7 +1873,6 @@ void ResetLibrary()
     g_fwd.clear();
     s_wm.clear();
     s_gc.drop();
-    g_borrowedUd.clear();
     g_activeFakeFrames.clear();
     g_trampolineCallStates.clear();
 }

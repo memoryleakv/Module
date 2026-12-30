@@ -806,6 +806,9 @@ static bool is_executor_state(lua_State* L)
     if (Oth::g_trampolineGameThread.load(std::memory_order_acquire) > 0)
         return false;
 
+    if (Oth::GetOriginalThread(L) != nullptr)
+        return true;
+
     lua_State* const exploitThread = Shared::LoadExploitThread();
     if (exploitThread && L == exploitThread)
         return true;
@@ -1617,7 +1620,7 @@ int namecall_hook(lua_State* L)
             {
                 lua_insert(L, 1);
                 luaD_callint(L, L->base, LUA_MULTRET, lua_isyieldable(L) != 0);
-                return RecordNamecallResult(L, entryNargs, Closures::finish_yieldable_call(L));
+                return RecordNamecallResult(L, 0, Closures::finish_yieldable_call(L));
             }
             lua_pop(L, 1);
         }
@@ -1673,7 +1676,7 @@ int namecall_hook(lua_State* L)
         {
             lua_insert(L, 1);
             luaD_callint(L, L->base, LUA_MULTRET, lua_isyieldable(L) != 0);
-            return RecordNamecallResult(L, entryNargs, Closures::finish_yieldable_call(L));
+            return RecordNamecallResult(L, 0, Closures::finish_yieldable_call(L));
         }
     }
     lua_pop(L, 1);
