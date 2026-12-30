@@ -115,30 +115,47 @@ int Instance::getinstances(lua_State* L)
 {
     luaL_trimstack(L, 0);
 
-    lua_createtable(L, 4096, 0);
-    const int resultIdx = lua_gettop(L);
-    int index = 0;
-    std::unordered_set<const void*> seen;
-    seen.reserve(4096);
-    std::unordered_set<uintptr_t> knownInstances;
-    knownInstances.reserve(4096);
-    std::vector<uintptr_t> queue;
-    queue.reserve(4096);
-
     lua_pushvalue(L, LUA_REGISTRYINDEX);
     lua_pushlightuserdata(L, reinterpret_cast<void*>(Roblox::InstanceBridge::UintPtr));
     lua_rawget(L, -2);
+    lua_remove(L, -2); // pop registry; stack: [1] bridge
 
-    if (lua_istable(L, -1))
+    size_t estCap = 4096;
+    if (lua_istable(L, 1))
+    {
+        const LuaTable* bridgeTbl = hvalue(luaA_toobject(L, 1));
+        if (bridgeTbl)
+        {
+            const size_t nodeCount = size_t{1} << bridgeTbl->lsizenode;
+            const size_t total = static_cast<size_t>(bridgeTbl->sizearray > 0 ? bridgeTbl->sizearray : 0) + nodeCount;
+            if (total > estCap)
+                estCap = (total < 65536) ? total : 65536;
+        }
+    }
+
+    lua_createtable(L, static_cast<int>(estCap), 0);
+    lua_insert(L, 1); // stack: [1] result, [2] bridge
+    const int resultIdx = 1;
+    const int bridgeIdx = 2;
+    int index = 0;
+    std::unordered_set<const void*> seen;
+    seen.reserve(estCap);
+    std::unordered_set<uintptr_t> knownInstances;
+    knownInstances.reserve(estCap);
+    std::vector<uintptr_t> queue;
+    queue.reserve(estCap);
+    LuaTable* cachedInstanceMt = nullptr;
+
+    if (lua_istable(L, bridgeIdx))
     {
         // Snapshot the cache values first: reading through the weak bridge table
         // must not let a GC step change the table while lua_next walks it.
-        lua_createtable(L, 4096, 0);
+        lua_createtable(L, static_cast<int>(estCap), 0);
         const int snapIdx = lua_gettop(L);
         int rawCount = 0;
 
         lua_pushnil(L);
-        while (lua_next(L, -3) != 0)
+        while (lua_next(L, bridgeIdx) != 0)
         {
             if (lua_type(L, -1) == LUA_TUSERDATA)
                 lua_rawseti(L, snapIdx, ++rawCount);
@@ -149,8 +166,20 @@ int Instance::getinstances(lua_State* L)
         for (int i = 1; i <= rawCount; ++i)
         {
             lua_rawgeti(L, snapIdx, i);
-            const char* tn = luaL_typename(L, -1);
-            if (tn && strcmp(tn, ("Instance")) == 0)
+            const TValue* tv = luaA_toobject(L, -1);
+            Udata* u = (tv && ttisuserdata(tv)) ? uvalue(tv) : nullptr;
+            bool isInstance = (u != nullptr && cachedInstanceMt != nullptr && u->metatable == cachedInstanceMt);
+            if (!isInstance && u)
+            {
+                const char* tn = luaL_typename(L, -1);
+                if (tn && strcmp(tn, ("Instance")) == 0)
+                {
+                    isInstance = true;
+                    if (!cachedInstanceMt)
+                        cachedInstanceMt = u->metatable;
+                }
+            }
+            if (isInstance)
             {
                 void* ud = lua_touserdata(L, -1);
                 uintptr_t raw = 0;
@@ -158,7 +187,7 @@ int Instance::getinstances(lua_State* L)
                     std::memcpy(&raw, ud, sizeof(raw));
                 if (!raw || knownInstances.insert(raw).second)
                 {
-                    if (seen.insert(ud).second)
+                    if (ud && seen.insert(ud).second)
                     {
                         lua_pushvalue(L, -1);
                         lua_rawseti(L, resultIdx, ++index);
@@ -170,7 +199,7 @@ int Instance::getinstances(lua_State* L)
         }
         lua_pop(L, 1); // snapIdx
     }
-    lua_pop(L, 2);
+    lua_pop(L, 1); // bridge ([1] result remains at resultIdx)
 
     // Include engine children of cached instances (for example the child of a
     // clone, which has no Lua userdata wrapper until someone touches it).
