@@ -114,11 +114,11 @@ static bool weak_obj_has_ref(std::uintptr_t weak_obj)
         return false;
     std::int32_t fnCand = 0;
     std::int32_t thCand = 0;
-    return signal_safe_read(reinterpret_cast<void*>(weak_obj + ConnOffsets::SlotWrapper::function_id_fallback), &fnCand,
-                            sizeof(fnCand)) &&
-           signal_safe_read(reinterpret_cast<void*>(weak_obj + ConnOffsets::SlotWrapper::function_id), &thCand,
-                            sizeof(thCand)) &&
-           ((fnCand > 0 && fnCand < 0x1000000) || (thCand > 0 && thCand < 0x1000000));
+    const bool readA = signal_safe_read(
+        reinterpret_cast<void*>(weak_obj + ConnOffsets::SlotWrapper::function_id_fallback), &fnCand, sizeof(fnCand));
+    const bool readB = signal_safe_read(reinterpret_cast<void*>(weak_obj + ConnOffsets::SlotWrapper::function_id),
+                                        &thCand, sizeof(thCand));
+    return (readA && fnCand > 0 && fnCand < 0x1000000) || (readB && thCand > 0 && thCand < 0x1000000);
 }
 
 static int weak_obj_score(std::uintptr_t ptr)
@@ -174,6 +174,7 @@ struct connection_struct
     bool ForeignState;
     std::uintptr_t weakIdentity;
     std::uintptr_t waitIdentity;
+    std::uintptr_t slotWrapperIdentity;
     uint64_t generation;
     std::uintptr_t owningInstance; // BindableEvent owner, for native foreign-state dispatch
     std::uintptr_t headSlotAddr;
@@ -229,6 +230,7 @@ inline std::unordered_set<std::uintptr_t> g_fired_connections;
 struct DisabledSlotState
 {
     std::uintptr_t weakObj;
+    std::uintptr_t slotWrapper;
     lua_State* thread;
     std::int32_t origFuncId;
     std::int32_t noopFuncId;
@@ -463,11 +465,23 @@ static bool connection_is_disconnected(std::uintptr_t connection)
     return live;
 }
 
+static bool disabled_slot_anchor_matches(std::uintptr_t connection, const DisabledSlotState& state)
+{
+    if (get_weak_object_ptr(connection) == state.weakObj)
+        return true;
+    if (!state.slotWrapper)
+        return false;
+    std::uintptr_t curWrap = 0;
+    return signal_safe_read(reinterpret_cast<void*>(connection + ConnOffsets::Connection::slot_wrapper), &curWrap,
+                            sizeof(curWrap)) &&
+           curWrap == state.slotWrapper;
+}
+
 static bool disabled_state_is_live(std::uintptr_t connection, const DisabledSlotState& state)
 {
     if (!connection || !IsPtrValid(connection) || !state.weakObj || !IsPtrValid(state.weakObj))
         return false;
-    if (get_weak_object_ptr(connection) != state.weakObj)
+    if (!disabled_slot_anchor_matches(connection, state))
         return false;
     lua_State* curThread = get_connection_thread(state.weakObj);
     if (curThread && state.thread && lua_thread_looks_alive(curThread) && lua_thread_looks_alive(state.thread) &&
@@ -1448,8 +1462,12 @@ static int conn_disable(lua_State* L)
                     if (isFn &&
                         signal_safe_write(reinterpret_cast<void*>(weak_obj + funcOff), &noopFuncId, sizeof(noopFuncId)))
                     {
-                        g_disabled_slot_funcs[con->connection] =
-                            DisabledSlotState{weak_obj, refState, origFuncId, noopFuncId, funcOff, hadNativeThread};
+                        std::uintptr_t slotWrapper = 0;
+                        signal_safe_read(
+                            reinterpret_cast<void*>(con->connection + ConnOffsets::Connection::slot_wrapper),
+                            &slotWrapper, sizeof(slotWrapper));
+                        g_disabled_slot_funcs[con->connection] = DisabledSlotState{
+                            weak_obj, slotWrapper, refState, origFuncId, noopFuncId, funcOff, hadNativeThread};
                         return 0;
                     }
                 }
@@ -1493,7 +1511,7 @@ static void restore_disabled_slot(std::uintptr_t connection)
 
     if (!connection || !IsPtrValid(connection) || !state.weakObj || !IsPtrValid(state.weakObj) || state.origFuncId <= 0)
         return;
-    if (get_weak_object_ptr(connection) != state.weakObj)
+    if (!disabled_slot_anchor_matches(connection, state))
         return;
 
     const std::uintptr_t off = state.funcOff ? state.funcOff : ConnOffsets::SlotWrapper::function_id_fallback;
@@ -1712,11 +1730,27 @@ static bool connection_proxy_live(connection_struct* con)
         const std::uintptr_t currentWeak = get_weak_object_ptr(con->connection);
         if (currentWeak != con->weakIdentity)
         {
-            LOGF("Signals", "connection_proxy_live weakIdentity mismatch conn=0x%llx old=0x%llx cur=0x%llx",
-                 static_cast<unsigned long long>(con->connection), static_cast<unsigned long long>(con->weakIdentity),
-                 static_cast<unsigned long long>(currentWeak));
-            con->IsValid = false;
-            return false;
+            std::uintptr_t curWrap = 0;
+            const bool sameWrapper =
+                con->slotWrapperIdentity &&
+                signal_safe_read(reinterpret_cast<void*>(con->connection + ConnOffsets::Connection::slot_wrapper),
+                                 &curWrap, sizeof(curWrap)) &&
+                curWrap == con->slotWrapperIdentity;
+            if ((find_live_disabled_state(con->connection, nullptr) || (sameWrapper && currentWeak != 0)) &&
+                !connection_has_disconnect_marker(con->connection))
+            {
+                con->weakIdentity = currentWeak ? currentWeak : con->weakIdentity;
+            }
+            else
+            {
+                LOGF("Signals",
+                     "connection_proxy_live weakIdentity mismatch conn=0x%llx old=0x%llx cur=0x%llx wrap=0x%llx",
+                     static_cast<unsigned long long>(con->connection),
+                     static_cast<unsigned long long>(con->weakIdentity), static_cast<unsigned long long>(currentWeak),
+                     static_cast<unsigned long long>(curWrap));
+                con->IsValid = false;
+                return false;
+            }
         }
     }
     else if (con->waitIdentity)
@@ -1752,6 +1786,10 @@ static void initialize_connection_proxy(connection_struct* con, std::uintptr_t c
     con->ForeignState = false;
     con->weakIdentity = con->IsValid ? get_weak_object_ptr(connection) : 0;
     con->waitIdentity = con->IsValid ? reinterpret_cast<std::uintptr_t>(get_wait_thread(connection)) : 0;
+    con->slotWrapperIdentity = 0;
+    if (con->IsValid)
+        signal_safe_read(reinterpret_cast<void*>(connection + ConnOffsets::Connection::slot_wrapper),
+                         &con->slotWrapperIdentity, sizeof(con->slotWrapperIdentity));
     con->generation = Shared::StateGeneration.load();
     if (con->IsValid)
     {
