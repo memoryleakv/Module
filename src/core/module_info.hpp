@@ -3,7 +3,7 @@
 #include "core/roblox/security/xorstr.hpp"
 
 #ifndef HAZE_VERSION
-#define HAZE_VERSION "1.0.0"
+#define HAZE_VERSION "1.8.24"
 #endif
 
 namespace ModuleInfo
