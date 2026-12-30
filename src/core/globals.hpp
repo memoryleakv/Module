@@ -48,6 +48,33 @@ inline lua_State* RobloxState;
 inline int RobloxPcallRef = LUA_NOREF;
 inline global_State* RobloxPcallGlobal = nullptr;
 
+enum class TeleportState : int
+{
+    Waiting = 0,
+    Loading = 1,
+    Ready = 2,
+    Leaving = 3,
+};
+
+inline std::atomic<TeleportState> CurrentTeleportState{TeleportState::Waiting};
+
+inline lua_State* LoadExploitThread() noexcept
+{
+    return std::atomic_ref<lua_State*>(ExploitThread).load(std::memory_order_acquire);
+}
+inline void StoreExploitThread(lua_State* state) noexcept
+{
+    std::atomic_ref<lua_State*>(ExploitThread).store(state, std::memory_order_release);
+}
+inline lua_State* LoadRobloxState() noexcept
+{
+    return std::atomic_ref<lua_State*>(RobloxState).load(std::memory_order_acquire);
+}
+inline void StoreRobloxState(lua_State* state) noexcept
+{
+    std::atomic_ref<lua_State*>(RobloxState).store(state, std::memory_order_release);
+}
+
 inline std::atomic<uint64_t> StateGeneration{0};
 inline std::atomic<uintptr_t> HiddenGuiPtr{0};
 inline std::atomic<int> HiddenGuiRef{LUA_NOREF};

@@ -415,6 +415,10 @@ static void InvokeExecutionCallback(const Execution::ResultCallback& Callback, c
 // scripts cost N frames before the last one even loaded.
 static void DrainExecutionQueue(lua_State* L)
 {
+    if (Shared::CurrentTeleportState.load(std::memory_order_acquire) != Shared::TeleportState::Ready ||
+        !Shared::IsInitializedOnGame.load(std::memory_order_acquire))
+        return;
+
     std::vector<std::string> PendingSource;
     std::vector<Shared::CompiledExecutionRequest> PendingBytecode;
     {
@@ -437,6 +441,8 @@ static void DrainExecutionQueue(lua_State* L)
     size_t nextBytecodeIdx = 0;
     for (; nextBytecodeIdx < PendingBytecode.size(); ++nextBytecodeIdx)
     {
+        if (Shared::CurrentTeleportState.load(std::memory_order_acquire) != Shared::TeleportState::Ready)
+            break;
         auto& Request = PendingBytecode[nextBytecodeIdx];
         if (Request.Bytecode.empty())
             continue;
@@ -457,6 +463,8 @@ static void DrainExecutionQueue(lua_State* L)
     size_t nextSourceIdx = 0;
     for (; nextSourceIdx < PendingSource.size(); ++nextSourceIdx)
     {
+        if (Shared::CurrentTeleportState.load(std::memory_order_acquire) != Shared::TeleportState::Ready)
+            break;
         std::string& Script = PendingSource[nextSourceIdx];
         if (Script.empty())
             continue;
@@ -559,6 +567,7 @@ static int g_InitExceptionCount = 0;
 constexpr int kMaxInitExceptions = 3;
 
 static std::atomic<uint64_t> g_LastStepTickMs{0};
+static std::atomic<uint64_t> g_LoadingStartTickMs{0};
 static std::atomic<DWORD> g_StepThreadId{0};
 static std::atomic<const char*> g_StepPhase{"idle"};
 static std::atomic<bool> g_InStepHook{false};
@@ -971,13 +980,13 @@ void Reset(const char* Reason = "unknown")
                  static_cast<unsigned long long>(Health::Get().generation), resetReason);
         EventLog::Emit("Reset", resetDetail);
     }
-    Shared::JobStepLocked = true;
-    Shared::IsInitializedOnGame = false;
+    Shared::CurrentTeleportState.store(Shared::TeleportState::Leaving, std::memory_order_release);
+    Shared::JobStepLocked.store(true, std::memory_order_release);
+    Shared::IsInitializedOnGame.store(false, std::memory_order_release);
     Shared::AnyUserScriptRequested.store(false, std::memory_order_release);
     g_InitExceptionCount = 0;
-    Shared::StateGeneration.fetch_add(1);
+    Shared::StateGeneration.fetch_add(1, std::memory_order_acq_rel);
     g_LastUserScriptActivityMs.store(0, std::memory_order_release);
-    g_ActiveYieldResumptions.store(0, std::memory_order_release);
 
     std::lock_guard<std::mutex> stepLock(g_StepHookMutex);
 
@@ -988,8 +997,8 @@ void Reset(const char* Reason = "unknown")
     // lua_State*) during reset: drop the C++ side state and let the dying
     // registry release its own references. Clearing these pointers first makes
     // every ResetLibraryState() take its no-Lua release path.
-    Shared::ExploitThread = nullptr;
-    Shared::RobloxState = nullptr;
+    Shared::StoreExploitThread(nullptr);
+    Shared::StoreRobloxState(nullptr);
     // These belong to the old DataModel's Luau global state. Clearing them
     // prevents a later lua_unref() from interpreting a stale registry index in
     // the new state (which faults at luaO_nilobject with 0xC0000005).
@@ -999,6 +1008,12 @@ void Reset(const char* Reason = "unknown")
     Shared::ScriptContext = 0;
     Shared::HiddenGuiPtr.store(0, std::memory_order_release);
     g_RequireScriptContext = 0;
+
+    // Wait briefly in Leaving so fast in-flight workers observe the incremented
+    // StateGeneration before per-library state is torn down.
+    for (int waitMs = 0; waitMs < 150 && g_ActiveYieldResumptions.load(std::memory_order_acquire) > 0; ++waitMs)
+        Sleep(1);
+    g_ActiveYieldResumptions.store(0, std::memory_order_release);
 
     Websocket::teardown();
     Drawing::ResetLibraryState();
@@ -1237,9 +1252,45 @@ static void EmitGameInitEvent(uint64_t placeId)
     EventLog::Emit("GameInit", detail);
 }
 
+static void FinishResetToWaiting()
+{
+    Shared::LastDataModel = 0;
+    Shared::CurrentTeleportState.store(Shared::TeleportState::Waiting, std::memory_order_release);
+}
+
+static bool ProbeDataModelIsLoaded(lua_State* mainThread)
+{
+    if (!mainThread || !CheckMemory(reinterpret_cast<uintptr_t>(mainThread)))
+        return false;
+
+    bool loaded = false;
+    const int savedTop = lua_gettop(mainThread);
+    lua_State* probe = lua_newthread(mainThread);
+    if (!probe)
+    {
+        lua_settop(mainThread, savedTop);
+        return false;
+    }
+    luaL_sandboxthread(probe);
+    task_scheduler::SetThreadCapabilities(probe, 8, MaxCapabilities);
+    lua_getglobal(probe, "game");
+    if (lua_isuserdata(probe, -1))
+    {
+        lua_getfield(probe, -1, "IsLoaded");
+        if (lua_isfunction(probe, -1))
+        {
+            lua_pushvalue(probe, -2);
+            if (lua_pcall(probe, 1, 1, 0) == LUA_OK)
+                loaded = lua_toboolean(probe, -1) != 0;
+        }
+    }
+    lua_settop(mainThread, savedTop);
+    return loaded;
+}
+
 static bool InitializeGameImpl()
 {
-    if (Shared::IsInitializedOnGame)
+    if (Shared::IsInitializedOnGame.load(std::memory_order_acquire))
         return true;
 
     if (!CheckVersionGuard())
@@ -1275,11 +1326,16 @@ static bool InitializeGameImpl()
         return false;
     }
 
-    Shared::RobloxState = MainThread;
-
-    Shared::RobloxState = reinterpret_cast<lua_State*>(MainThread);
-    if (!Shared::RobloxState)
+    constexpr uint64_t kGameLoadedWaitCapMs = 10000;
+    const uint64_t loadingStarted = g_LoadingStartTickMs.load(std::memory_order_acquire);
+    const uint64_t elapsedLoadingMs = loadingStarted ? (GetTickCount64() - loadingStarted) : kGameLoadedWaitCapMs;
+    if (elapsedLoadingMs < kGameLoadedWaitCapMs && !ProbeDataModelIsLoaded(MainThread))
+    {
+        Health::SetPhase("waiting game:IsLoaded()");
         return false;
+    }
+
+    Shared::StoreRobloxState(MainThread);
 
     InitializationPhase = "sync Luau flags";
     Health::SetPhase("sync Luau flags");
@@ -1287,38 +1343,41 @@ static bool InitializeGameImpl()
 
     InitializationPhase = "lua_newthread";
     Health::SetPhase("lua_newthread");
-    Shared::ExploitThread = lua_newthread(Shared::RobloxState);
-    if (!Shared::ExploitThread)
+    lua_State* newExploitThread = lua_newthread(MainThread);
+    if (!newExploitThread)
     {
+        Shared::StoreRobloxState(nullptr);
         ReportSchedulerError("lua_newthread returned null");
         return false;
     }
-    lua_ref(Shared::RobloxState, -1);
-    lua_pop(Shared::RobloxState, 1);
+    lua_ref(MainThread, -1);
+    lua_pop(MainThread, 1);
+    Shared::StoreExploitThread(newExploitThread);
 
     InitializationPhase = "sandbox thread";
     Health::SetPhase("sandbox thread");
-    luaL_sandboxthread(Shared::ExploitThread);
-    task_scheduler::SetThreadCapabilities(Shared::ExploitThread, 8, MaxCapabilities);
+    luaL_sandboxthread(newExploitThread);
+    task_scheduler::SetThreadCapabilities(newExploitThread, 8, MaxCapabilities);
     InitializationPhase = "environment initialization";
     Health::SetPhase("environment initialization");
-    Environment->initalizeEnvironment(Shared::ExploitThread);
+    Environment->initalizeEnvironment(newExploitThread);
 
     InitializationPhase = "scoped require hook";
     Health::SetPhase("scoped require hook");
-    InstallScopedRequire(Shared::ExploitThread);
+    InstallScopedRequire(newExploitThread);
 
-    Shared::IsInitializedOnGame = true;
+    Shared::CurrentTeleportState.store(Shared::TeleportState::Ready, std::memory_order_release);
+    Shared::IsInitializedOnGame.store(true, std::memory_order_release);
     g_InitExceptionCount = 0;
     LastSchedulerError.clear();
     MarkGameReady(VersionGuard::Evaluate().actualVersion);
     LOGF("TaskScheduler", "Execution initialized: context=%p main=%p executor=%p",
-         reinterpret_cast<void*>(ScriptContext), MainThread, Shared::ExploitThread);
+         reinterpret_cast<void*>(ScriptContext), MainThread, newExploitThread);
 
     DispatchTeleportQueue();
 
     uint64_t currentPlaceId = 0;
-    RefreshInstanceSessionInfo(Shared::ExploitThread, &currentPlaceId);
+    RefreshInstanceSessionInfo(newExploitThread, &currentPlaceId);
     EmitGameInitEvent(currentPlaceId);
 
     // Run auto-exec files only after the environment and any queued init
@@ -1336,16 +1395,17 @@ static bool InitializeGame()
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
-        Shared::IsInitializedOnGame = false;
-        Shared::RobloxState = nullptr;
-        Shared::ExploitThread = nullptr;
+        Shared::CurrentTeleportState.store(Shared::TeleportState::Loading, std::memory_order_release);
+        Shared::IsInitializedOnGame.store(false, std::memory_order_release);
+        Shared::StoreRobloxState(nullptr);
+        Shared::StoreExploitThread(nullptr);
         ++g_InitExceptionCount;
         char Message[256]{};
         if (g_InitExceptionCount >= kMaxInitExceptions)
         {
-            Shared::JobStepLocked = true;
+            Shared::JobStepLocked.store(true, std::memory_order_release);
             snprintf(Message, sizeof(Message),
-                     "Initialization exception 0x%08lX during %s (%d/%d) — locking step hook to stop retries",
+                     "Initialization exception 0x%08lX during %s (%d/%d) â€” locking step hook to stop retries",
                      GetExceptionCode(), InitializationPhase, g_InitExceptionCount, kMaxInitExceptions);
             MarkInitFailed(Message);
         }
@@ -1361,22 +1421,28 @@ static bool InitializeGame()
 
 static bool ExecuteGameImpl()
 {
-    if (!Shared::IsInitializedOnGame || !Shared::ExploitThread || !Shared::RobloxState)
+    if (Shared::CurrentTeleportState.load(std::memory_order_acquire) != Shared::TeleportState::Ready ||
+        !Shared::IsInitializedOnGame.load(std::memory_order_acquire))
+        return false;
+
+    lua_State* exploitThread = Shared::LoadExploitThread();
+    lua_State* robloxState = Shared::LoadRobloxState();
+    if (!exploitThread || !robloxState)
         return false;
 
     g_StepPhase.store("DrainExecutionQueue", std::memory_order_release);
-    DrainExecutionQueue(Shared::ExploitThread);
+    DrainExecutionQueue(exploitThread);
 
     // UI callbacks are queued by the render thread and run here, on the thread
     // that owns the Lua state.
     g_StepPhase.store("RunPendingCallbacks", std::memory_order_release);
-    module::core::graphics::ui::c_ui::run_pending_callbacks(Shared::ExploitThread);
+    module::core::graphics::ui::c_ui::run_pending_callbacks(exploitThread);
 
     // Immediate-mode ImGui: the Lua callback rebuilds this frame's widgets.
-    Luaui::run_on_render(Shared::ExploitThread);
+    Luaui::run_on_render(exploitThread);
 
     g_StepPhase.store("DrawingImmediate::Render", std::memory_order_release);
-    DrawingImmediate::Render(Shared::ExploitThread);
+    DrawingImmediate::Render(exploitThread);
     g_StepPhase.store("Raknet", std::memory_order_release);
     if (FeatureGates::RaknetEnabled() || FeatureGates::NetEnabled())
     {
@@ -1386,11 +1452,10 @@ static bool ExecuteGameImpl()
                 Raknet::InitializeHook(peerJob);
         }
         if (Raknet::NeedsDiagScan())
-            Raknet::DiagScan(Shared::ExploitThread,
-                             task_scheduler::GetJobByTypeName(ClientOffsets::RakNet::JobNameRecv, 0));
-        Raknet::ProcessCallbacks(Shared::ExploitThread);
+            Raknet::DiagScan(exploitThread, task_scheduler::GetJobByTypeName(ClientOffsets::RakNet::JobNameRecv, 0));
+        Raknet::ProcessCallbacks(exploitThread);
     }
-    RemoteSpy::Tick(Shared::ExploitThread);
+    RemoteSpy::Tick(exploitThread);
     g_StepPhase.store("Yielding::RunYield", std::memory_order_release);
     Yielding::RunYield();
     Script::TickGCPause();
@@ -1413,7 +1478,8 @@ static bool ExecuteGame()
 
 static uintptr_t stepHook(uintptr_t Job, uintptr_t Stats)
 {
-    const Shared::JobStep_t origStep = Shared::OriginalStepFunction;
+    const Shared::JobStep_t origStep =
+        std::atomic_ref<Shared::JobStep_t>(Shared::OriginalStepFunction).load(std::memory_order_acquire);
     if (!origStep || origStep == &stepHook)
         return 0;
 
@@ -1421,21 +1487,26 @@ static uintptr_t stepHook(uintptr_t Job, uintptr_t Stats)
     g_LastStepTickMs.store(GetTickCount64(), std::memory_order_release);
     g_InStepHook.store(true, std::memory_order_release);
 
-    if (!Shared::JobStepLocked)
+    if (!Shared::JobStepLocked.load(std::memory_order_acquire))
     {
         ScopedExecuteFaultSkip executeFaultSkip;
         g_StepPhase.store("wait_StepHookMutex", std::memory_order_release);
         std::lock_guard<std::mutex> stepLock(g_StepHookMutex);
+        const Shared::TeleportState tpState = Shared::CurrentTeleportState.load(std::memory_order_acquire);
         const uintptr_t currentDm = task_scheduler::GetDataModel();
-        if (!Shared::JobStepLocked && currentDm && currentDm == Shared::LastDataModel && IsGameLoaded(currentDm) &&
+        if (!Shared::JobStepLocked.load(std::memory_order_acquire) &&
+            (tpState == Shared::TeleportState::Loading || tpState == Shared::TeleportState::Ready) && currentDm &&
+            currentDm == Shared::LastDataModel && IsGameLoaded(currentDm) &&
             Job == Shared::LastWaitingHybridScriptsJob && CheckMemory(Job))
         {
-            if (!Shared::IsInitializedOnGame)
+            if (tpState == Shared::TeleportState::Loading &&
+                !Shared::IsInitializedOnGame.load(std::memory_order_acquire))
             {
                 g_StepPhase.store("InitializeGame", std::memory_order_release);
                 InitializeGame();
             }
-            else
+            else if (tpState == Shared::TeleportState::Ready &&
+                     Shared::IsInitializedOnGame.load(std::memory_order_acquire))
             {
                 ExecuteGame();
             }
@@ -1470,7 +1541,9 @@ void task_scheduler::TeleportHandler()
     {
         LOGF("TaskScheduler", "Waiting for a loaded DataModel");
         Health::SetPhase("waiting DataModel");
-        Shared::IsInitializedOnGame = false;
+        Shared::CurrentTeleportState.store(Shared::TeleportState::Waiting, std::memory_order_release);
+        Shared::JobStepLocked.store(true, std::memory_order_release);
+        Shared::IsInitializedOnGame.store(false, std::memory_order_release);
 
         uintptr_t DataModel = task_scheduler::GetDataModel();
         while (!IsGameLoaded(DataModel))
@@ -1481,6 +1554,7 @@ void task_scheduler::TeleportHandler()
         }
 
         Shared::LastDataModel = DataModel;
+        Shared::CurrentTeleportState.store(Shared::TeleportState::Loading, std::memory_order_release);
 
         uintptr_t GameWHSJ = 0;
         Health::SetPhase("waiting hybrid job");
@@ -1498,7 +1572,7 @@ void task_scheduler::TeleportHandler()
         if (!GameWHSJ)
         {
             Reset("hybrid job missing");
-            Shared::LastDataModel = 0;
+            FinishResetToWaiting();
             continue;
         }
 
@@ -1508,14 +1582,14 @@ void task_scheduler::TeleportHandler()
         if (!CheckMemory(Shared::LastWaitingHybridScriptsJob))
         {
             Reset("hybrid job unreadable");
-            Shared::LastDataModel = 0;
+            FinishResetToWaiting();
             continue;
         }
         const auto jobVFtable = *reinterpret_cast<uintptr_t**>(Shared::LastWaitingHybridScriptsJob);
         if (!jobVFtable)
         {
             Reset("hybrid job vtable null");
-            Shared::LastDataModel = 0;
+            FinishResetToWaiting();
             continue;
         }
         if (jobVFtable != Shared::HybridJobVtable &&
@@ -1536,36 +1610,38 @@ void task_scheduler::TeleportHandler()
             {
                 delete[] newVFtable;
                 Reset("hybrid job vtable unreadable");
-                Shared::LastDataModel = 0;
+                FinishResetToWaiting();
                 continue;
             }
 
             Shared::OriginalHybridJobVtable = jobVFtable;
-            Shared::OriginalStepFunction = reinterpret_cast<Shared::JobStep_t>(newVFtable[8]);
+            std::atomic_ref<Shared::JobStep_t>(Shared::OriginalStepFunction)
+                .store(reinterpret_cast<Shared::JobStep_t>(newVFtable[8]), std::memory_order_release);
             newVFtable[8] = reinterpret_cast<uintptr_t>(&stepHook);
 
             Shared::HybridJobVtable = newVFtable;
         }
 
-        Shared::JobStepLocked = false;
-        Health::SetPhase("job hooked");
-
         if (task_scheduler::GetDataModel() != Shared::LastDataModel ||
             !CheckMemory(Shared::LastWaitingHybridScriptsJob))
         {
             Reset("hybrid job invalidated before hook");
-            Shared::LastDataModel = 0;
             Shared::LastWaitingHybridScriptsJob = 0;
+            FinishResetToWaiting();
             continue;
         }
 
         if (!InstallJobVtableSafely())
         {
             Reset("hybrid job vtable swap failed");
-            Shared::LastDataModel = 0;
             Shared::LastWaitingHybridScriptsJob = 0;
+            FinishResetToWaiting();
             continue;
         }
+
+        g_LoadingStartTickMs.store(GetTickCount64(), std::memory_order_release);
+        Shared::JobStepLocked.store(false, std::memory_order_release);
+        Health::SetPhase("job hooked");
         LOGF("TaskScheduler", "Installed job step callback; original=%p", Shared::OriginalStepFunction);
 
         while (true)
@@ -1583,8 +1659,8 @@ void task_scheduler::TeleportHandler()
                 snprintf(reason, sizeof(reason), "DataModel changed or unloaded (old=%p new=%p)",
                          reinterpret_cast<void*>(Shared::LastDataModel), reinterpret_cast<void*>(currentDatamodel));
                 Reset(reason);
-                Shared::LastDataModel = 0;
                 Shared::LastWaitingHybridScriptsJob = 0;
+                FinishResetToWaiting();
                 break;
             }
 
