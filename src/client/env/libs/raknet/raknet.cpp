@@ -1017,18 +1017,15 @@ static void HandleRbxIncomingPacket(const uint8_t* data, uint32_t size)
     }
     QueueNetEvent(false, data, size, MEDIUM_PRIORITY, RELIABLE_ORDERED, 0);
 }
-static uintptr_t __fastcall rbxConnRecvHook(uintptr_t _this, uintptr_t outVec)
+static bool TryCopyRbxRecvElement(uintptr_t elem, uint8_t* outBuf, size_t maxBuf, size_t& outLen)
 {
-    uintptr_t ret = original_rbx_recv ? original_rbx_recv(_this, outVec) : 0;
-    if (!outVec || !CheckMemory(outVec + 0x10))
-        return ret;
-    uintptr_t begin = *reinterpret_cast<uintptr_t*>(outVec + 0x00);
-    uintptr_t end = *reinterpret_cast<uintptr_t*>(outVec + 0x08);
-    if (end <= begin || !CheckMemory(begin) || !CheckMemory(end - 1))
-        return ret;
-    constexpr uintptr_t kElemStride = 0x58;
-    for (uintptr_t elem = begin; elem + kElemStride <= end; elem += kElemStride)
+    outLen = 0;
+    __try
     {
+        constexpr uintptr_t kElemStride = 0x58;
+        if (!CheckMemory(elem) || !CheckMemory(elem + kElemStride - 1))
+            return false;
+
         uint8_t isInline = *reinterpret_cast<uint8_t*>(elem + 0x38);
         uintptr_t offset = *reinterpret_cast<uintptr_t*>(elem + 0x40);
         const uint8_t* data = nullptr;
@@ -1037,12 +1034,13 @@ static uintptr_t __fastcall rbxConnRecvHook(uintptr_t _this, uintptr_t outVec)
         {
             uintptr_t ptr = *reinterpret_cast<uintptr_t*>(elem + 0x00);
             uintptr_t endPtr = *reinterpret_cast<uintptr_t*>(elem + 0x08);
-            if (ptr && endPtr > ptr + offset)
+            if ((ptr & 0x3) == 0 && ptr >= 0x10000 && endPtr > ptr && offset <= (endPtr - ptr))
             {
-                size_t len = static_cast<size_t>(endPtr - (ptr + offset));
-                if (len > 0 && len <= 65536 && CheckMemory(ptr + offset) && CheckMemory(endPtr - 1))
+                uintptr_t payload = ptr + offset;
+                size_t len = static_cast<size_t>(endPtr - payload);
+                if (len > 0 && len <= maxBuf && CheckMemory(payload) && CheckMemory(endPtr - 1))
                 {
-                    data = reinterpret_cast<const uint8_t*>(ptr + offset);
+                    data = reinterpret_cast<const uint8_t*>(payload);
                     size = len;
                 }
             }
@@ -1056,8 +1054,61 @@ static uintptr_t __fastcall rbxConnRecvHook(uintptr_t _this, uintptr_t outVec)
                 size = static_cast<size_t>(inlineEnd - offset);
             }
         }
-        if (data && size > 0)
-            HandleRbxIncomingPacket(data, static_cast<uint32_t>(size));
+        if (!data || size == 0 || size > maxBuf)
+            return false;
+        memcpy(outBuf, data, size);
+        outLen = size;
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        outLen = 0;
+        return false;
+    }
+}
+
+static bool TryReadRbxRecvRange(uintptr_t outVec, uintptr_t& beginOut, uintptr_t& endOut)
+{
+    beginOut = 0;
+    endOut = 0;
+    __try
+    {
+        if (!outVec || !CheckMemory(outVec) || !CheckMemory(outVec + 0x10 - 1))
+            return false;
+        uintptr_t begin = *reinterpret_cast<uintptr_t*>(outVec + 0x00);
+        uintptr_t end = *reinterpret_cast<uintptr_t*>(outVec + 0x08);
+        constexpr uintptr_t kElemStride = 0x58;
+        if (begin < 0x10000 || (begin & 0x7) != 0 || (end & 0x7) != 0 || end <= begin)
+            return false;
+        const size_t span = static_cast<size_t>(end - begin);
+        if ((span % kElemStride) != 0 || span > kElemStride * 4096)
+            return false;
+        if (!CheckMemory(begin) || !CheckMemory(end - 1))
+            return false;
+        beginOut = begin;
+        endOut = end;
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+static uintptr_t __fastcall rbxConnRecvHook(uintptr_t _this, uintptr_t outVec)
+{
+    uintptr_t ret = original_rbx_recv ? original_rbx_recv(_this, outVec) : 0;
+    uintptr_t begin = 0;
+    uintptr_t end = 0;
+    if (!TryReadRbxRecvRange(outVec, begin, end))
+        return ret;
+    constexpr uintptr_t kElemStride = 0x58;
+    std::vector<uint8_t> packetCopy(65536);
+    for (uintptr_t elem = begin; elem + kElemStride <= end; elem += kElemStride)
+    {
+        size_t packetSize = 0;
+        if (TryCopyRbxRecvElement(elem, packetCopy.data(), packetCopy.size(), packetSize) && packetSize > 0)
+            HandleRbxIncomingPacket(packetCopy.data(), static_cast<uint32_t>(packetSize));
     }
     return ret;
 }
